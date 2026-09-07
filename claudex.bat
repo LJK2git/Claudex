@@ -1,2 +1,2 @@
 @echo off
-python "C:\dev\Claudex\claude_ai_client.py" %*
+"C:\Program Files\Python313\python.exe" "%~dp0claudex_launcher.py" %*

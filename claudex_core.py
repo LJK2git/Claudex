@@ -1,0 +1,112 @@
+"""Shared Claudex runtime used by the CLI and local workspace UI."""
+
+from __future__ import annotations
+
+import os
+import queue
+import threading
+import uuid
+
+import claude_ai_client as client
+
+
+class ClaudexRuntime:
+    """Own one workspace, session, model, and streaming agent connection."""
+
+    def __init__(self, work_dir: str | None = None, model: str = "sonnet"):
+        self.work_dir = os.path.abspath(work_dir or os.getcwd())
+        self.model = client.resolve_model(model)
+        self.credentials = client.CredentialManager()
+        self.session = {"conv_id": None, "created": False}
+        self._lock = threading.Lock()
+
+    def authenticate(self, auto_fetch: bool = False) -> bool:
+        if auto_fetch:
+            return self.credentials.auto_fetch()
+        if self.credentials.load():
+            return self.credentials.is_valid()
+        return self.credentials.auto_fetch()
+
+    def set_workspace(self, path: str) -> str:
+        target = os.path.abspath(os.path.expanduser(path))
+        if not os.path.isdir(target):
+            raise ValueError(f"Not a directory: {target}")
+        self.work_dir = target
+        return target
+
+    def new_session(self) -> None:
+        self.session = {"conv_id": None, "created": False}
+
+    def project_tree(self, path: str = ".") -> dict:
+        result = client.list_dir(path, base_dir=self.work_dir)
+        return result
+
+    def read_project_file(self, path: str) -> dict:
+        return client.read_file(path, base_dir=self.work_dir)
+
+    def git_diff(self) -> str:
+        try:
+            result = client.subprocess.run(
+                ["git", "diff", "--", "."],
+                cwd=self.work_dir,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            return result.stdout or result.stderr
+        except Exception as exc:
+            return f"git diff unavailable: {exc}"
+
+    def send(self, message: str, event_queue: queue.Queue, images: list[str] | None = None) -> None:
+        """Stream one real Claude response into an event queue for any UI."""
+        with self._lock:
+            clean, mention_context, mention_images = client.parse_at_mentions(
+                message, base_dir=self.work_dir
+            )
+            prompt = clean
+            context = mention_context
+            if client._needs_file_context(clean):
+                files = client.read_folder(".", base_dir=self.work_dir)
+                context = "\n".join(filter(None, [context, client.build_context_block(files)]))
+            instructions = client.load_claude_md(self.work_dir)
+            if instructions:
+                context = "\n".join(filter(None, [instructions, context]))
+            if context:
+                prompt = f"{context}\n\nUser request: {clean}"
+
+            attachments, api_files = [], []
+            image_paths = list(images or []) + mention_images
+            if image_paths:
+                attachments, api_files, errors = client._upload_images(
+                    self.credentials, image_paths
+                )
+                for error in errors:
+                    event_queue.put({"type": "error", "message": error})
+
+            event_queue.put({"type": "status", "message": "Claudex is thinking"})
+
+            def on_text(text: str) -> None:
+                event_queue.put({"type": "text", "text": text})
+
+            response, error = client._stream(
+                self.credentials,
+                prompt,
+                self.model,
+                self.session,
+                silent=True,
+                attachments=attachments,
+                files=api_files,
+                on_text=on_text,
+            )
+            if error:
+                event_queue.put({"type": "error", "message": error})
+            elif response:
+                written = client._auto_write_blocks(response, self.work_dir)
+                if written:
+                    event_queue.put({
+                        "type": "files",
+                        "files": [os.path.relpath(path, self.work_dir) for path in written],
+                    })
+            event_queue.put({"type": "done"})

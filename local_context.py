@@ -8,6 +8,8 @@ Tools exposed to Claude:
   list_dir(path)                  — directory listing
   read_file(path)                 — read file contents
   write_file(path, content)       — create or overwrite a file
+  edit_file(path, old, new)       — exact string replace in a file
+  glob_files(pattern, path)       — find files by glob
   search_files(pattern, path)     — grep-style search across files
   delete_file(path)               — delete a file (with confirmation)
   move_file(src, dst)             — rename / move a file
@@ -18,6 +20,7 @@ Context helpers (used internally by the client):
   format_file_summary(files)      — human-readable file list
 """
 
+import fnmatch
 import os
 import re
 import shutil
@@ -33,11 +36,33 @@ TEXT_EXTENSIONS = {
     ".cs", ".fs", ".vb", ".rb", ".php", ".swift", ".dart", ".lua",
     ".html", ".htm", ".css", ".scss", ".sass", ".less",
     ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
-    ".md", ".txt", ".rst", ".csv", ".xml", ".svg",
+    ".md", ".txt", ".rst", ".csv", ".xml",
     ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd",
     ".sql", ".graphql", ".proto",
     ".dockerfile", ".gitignore", ".gitattributes", ".editorconfig",
     ".prettierrc", ".eslintrc", ".babelrc", ".env.example",
+}
+
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+
+IMAGE_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+
+BINARY_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp", ".svg",  # images
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",  # docs
+    ".zip", ".tar", ".gz", ".bz2", ".7z", ".rar",  # archives
+    ".mp3", ".wav", ".flac", ".aac", ".ogg", ".mp4", ".avi", ".mkv", ".mov",  # media
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".dat",  # binaries
+    ".pyc", ".pyo", ".class", ".o", ".a", ".lib",  # compiled
+    ".db", ".sqlite", ".sqlite3",  # databases
+    ".woff", ".woff2", ".ttf", ".eot",  # fonts
 }
 
 IGNORE_DIRS = {
@@ -59,6 +84,8 @@ MAX_FILE_BYTES   = 200_000   # 200 KB per file
 MAX_TOTAL_CHARS  = 80_000    # total context per prompt
 MAX_FOLDER_FILES = 60
 MAX_SEARCH_RESULTS = 50
+MAX_GLOB_RESULTS = 200
+MAX_IMAGE_BYTES = 8_000_000  # 8 MB per image (claude.ai typical cap)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -176,6 +203,13 @@ def read_file(path: str, base_dir: str = ".") -> dict:
         )
         return result
 
+    if not _is_text_file(target):
+        result["error"] = (
+            f"Cannot read '{result['relpath']}' (this model does not support "
+            f"image/binary input). Supported text types: {', '.join(sorted(TEXT_EXTENSIONS))}"
+        )
+        return result
+
     try:
         with open(target, "r", encoding="utf-8", errors="replace") as f:
             result["content"] = f.read()
@@ -206,6 +240,126 @@ def write_file(path: str, content: str, base_dir: str = ".") -> dict:
         return {"ok": True, "path": target, "created": created, "error": None}
     except Exception as exc:
         return {"ok": False, "path": target, "created": False, "error": str(exc)}
+
+
+# ═══════════════════════════════════════════════════════════
+#  TOOL: edit_file  (exact string replace)
+# ═══════════════════════════════════════════════════════════
+
+def edit_file(path: str, old_string: str, new_string: str, base_dir: str = ".") -> dict:
+    """Replace the first exact occurrence of old_string in a file."""
+    target = _resolve(path, base_dir)
+    if not os.path.isfile(target):
+        return {"ok": False, "path": target, "error": f"File not found: {target}"}
+    try:
+        with open(target, "r", encoding="utf-8", errors="replace") as f:
+            original = f.read()
+    except Exception as exc:
+        return {"ok": False, "path": target, "error": str(exc)}
+    if old_string not in original:
+        return {"ok": False, "path": target, "error": "old_string not found in file"}
+    count = original.count(old_string)
+    updated = original.replace(old_string, new_string, 1)
+    try:
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(updated)
+        return {
+            "ok": True, "path": target, "error": None,
+            "replacements": 1, "occurrences": count,
+        }
+    except Exception as exc:
+        return {"ok": False, "path": target, "error": str(exc)}
+
+
+# ═══════════════════════════════════════════════════════════
+#  TOOL: glob_files
+# ═══════════════════════════════════════════════════════════
+
+def glob_files(pattern: str, path: str = ".", base_dir: str = ".") -> dict:
+    """Find files matching a glob pattern (e.g. **/*.py) under path."""
+    target = _resolve(path, base_dir)
+    if not os.path.isdir(target):
+        return {"ok": False, "pattern": pattern, "matches": [],
+                "error": f"Not a directory: {target}"}
+    matches = []
+    for root, dirs, files in os.walk(target):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS)
+        rel_root = os.path.relpath(root, target)
+        for fname in sorted(files):
+            if fname in IGNORE_FILES:
+                continue
+            rel = fname if rel_root == "." else os.path.join(rel_root, fname).replace("\\", "/")
+            if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(fname, pattern):
+                matches.append(rel)
+                if len(matches) >= MAX_GLOB_RESULTS:
+                    return {
+                        "ok": True, "pattern": pattern, "matches": matches,
+                        "truncated": True, "error": None,
+                    }
+    return {"ok": True, "pattern": pattern, "matches": matches,
+            "truncated": False, "error": None}
+
+
+def format_glob_results(result: dict) -> str:
+    if not result["ok"]:
+        return f"Error: {result['error']}"
+    if not result["matches"]:
+        return f"No files matching '{result['pattern']}'"
+    lines = [f"Files matching '{result['pattern']}':"]
+    lines.extend(f"  {m}" for m in result["matches"])
+    if result.get("truncated"):
+        lines.append(f"  ... (truncated at {MAX_GLOB_RESULTS})")
+    return "\n".join(lines)
+
+
+# ═══════════════════════════════════════════════════════════
+#  IMAGES
+# ═══════════════════════════════════════════════════════════
+
+def is_image_path(path: str) -> bool:
+    return Path(path).suffix.lower() in IMAGE_EXTENSIONS
+
+
+def image_mime(path: str) -> str:
+    return IMAGE_MIME.get(Path(path).suffix.lower(), "application/octet-stream")
+
+
+def describe_image(path: str, base_dir: str = ".") -> dict:
+    """Stat an image file for upload. Does not read binary into the prompt."""
+    target = _resolve(path, base_dir)
+    try:
+        relpath = os.path.relpath(target, base_dir)
+    except ValueError:
+        relpath = target
+    if not os.path.isfile(target):
+        return {"ok": False, "path": target, "relpath": relpath,
+                "error": f"Image not found: {target}"}
+    size = os.path.getsize(target)
+    if size > MAX_IMAGE_BYTES:
+        return {"ok": False, "path": target, "relpath": relpath,
+                "error": f"Image too large ({_fmt_size(size)}; max {_fmt_size(MAX_IMAGE_BYTES)})"}
+    if not is_image_path(target):
+        return {"ok": False, "path": target, "relpath": relpath,
+                "error": f"Not a supported image: {relpath}"}
+    return {
+        "ok": True, "path": target, "relpath": relpath,
+        "size": size, "mime": image_mime(target), "error": None,
+    }
+
+
+def load_claude_md(base_dir: str = ".") -> str:
+    for name in ("CLAUDEX.md", "CLAUDE.md", "claudex.md", "AGENTS.md"):
+        p = os.path.join(base_dir, name)
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+                if len(text) > 40_000:
+                    text = text[:40_000] + "\n[... truncated]"
+                return f"### Project instructions ({name})\n{text}\n### End instructions\n"
+            except OSError:
+                continue
+    return ""
 
 
 # ═══════════════════════════════════════════════════════════
@@ -410,11 +564,12 @@ def build_context_block(files: list, label: str = "") -> str:
 _AT_RE = re.compile(r'@(?:"([^"]+)"|\'([^\']+)\'|([^\s,;]+))')
 
 def parse_at_mentions(prompt: str, base_dir: str = ".") -> tuple:
-    """Resolve @path mentions in a prompt. Returns (clean_prompt, context_block)."""
+    """Resolve @path mentions. Returns (clean_prompt, context_block, image_paths)."""
     matches = _AT_RE.findall(prompt)
     if not matches:
-        return prompt, ""
+        return prompt, "", []
     files = []
+    images = []
     seen  = set()
     for groups in matches:
         raw  = groups[0] or groups[1] or groups[2]
@@ -424,6 +579,8 @@ def parse_at_mentions(prompt: str, base_dir: str = ".") -> tuple:
         seen.add(norm)
         if os.path.isdir(norm):
             files.extend(read_folder(norm, base_dir=base_dir))
+        elif os.path.isfile(norm) and is_image_path(norm):
+            images.append(norm)
         elif os.path.isfile(norm):
             files.append(read_file(norm, base_dir=base_dir))
         else:
@@ -431,7 +588,7 @@ def parse_at_mentions(prompt: str, base_dir: str = ".") -> tuple:
     clean   = _AT_RE.sub("", prompt).strip()
     clean   = re.sub(r"  +", " ", clean)
     context = build_context_block(files)
-    return clean, context
+    return clean, context, images
 
 
 # Code block extraction (kept for /save command)
@@ -518,6 +675,17 @@ def format_file_summary(files: list) -> str:
 # ═══════════════════════════════════════════════════════════
 #  INTERNAL HELPERS
 # ═══════════════════════════════════════════════════════════
+
+def _is_text_file(path: str) -> bool:
+    ext = Path(path).suffix.lower()
+    if ext in TEXT_EXTENSIONS:
+        return True
+    if ext in BINARY_EXTENSIONS:
+        return False
+    if not ext:
+        return True
+    return True
+
 
 def _resolve(path: str, base_dir: str) -> str:
     """Resolve a path against base_dir, expanding ~ and normalizing."""

@@ -27,12 +27,17 @@ if sys.platform == "win32":
 # ── Local tool layer ─────────────────────────────────────
 from local_context import (
     list_dir, format_dir_listing,
-    read_file, write_file,
+    read_file, write_file, edit_file,
+    glob_files, format_glob_results,
     search_files, format_search_results,
     delete_file, move_file,
     read_folder, build_context_block,
     parse_at_mentions, extract_code_blocks, write_files,
-    format_file_summary,
+    format_file_summary, load_claude_md, describe_image, is_image_path,
+)
+from cli_ui import (
+    ClaudeCodePrompt, print_welcome, cycle_permission_mode, MODE_LABELS,
+    save_clipboard_image, HAS_PT,
 )
 
 # ═══════════════════════════════════════════════════════════
@@ -92,31 +97,74 @@ MAX_AGENT_TURNS = 20   # safety cap on autonomous iterations
 # ═══════════════════════════════════════════════════════════
 
 SYSTEM_PROMPT = """\
-You are CLAUDEX, an expert coding assistant. You are helping a developer work on a local project.
-
-The project files have been loaded and are shown below. When the user asks you to create, \
-edit, or modify files:
-
-1. Always respond with the COMPLETE file content in a fenced code block.
-2. Always put the target filename on the line immediately before the code block, like this:
-
-`src/main.py`
-```python
-# complete file content here
-```
-
-3. If creating multiple files, use a separate block for each with its filename above it.
-4. Never use placeholders like "# rest unchanged" — always write the full file.
-5. For shell commands (install, run tests, etc.) wrap them in a shell block:
-
-```shell
-pip install flask
-```
-
-The client will automatically write your code blocks to the correct files and run \
-shell commands (with user confirmation). You do not need to tell the user to copy-paste anything.
+You are Claude Code running inside CLAUDEX, a local coding agent. You work on the user's \
+machine. Do not dump entire projects into your replies — use tools to inspect only what you need.
 
 Working directory: {work_dir}
+Permission mode: {perm_mode}
+
+## Tools
+Call tools with this exact XML (you may call several in one reply). Never wrap tool XML in markdown fences.
+
+<tool:list_dir>
+<path>.</path>
+</tool:list_dir>
+
+<tool:read_file>
+<path>relative/or/absolute/path</path>
+</tool:read_file>
+
+<tool:write_file>
+<path>path</path>
+<content>
+full file contents
+</content>
+</tool:write_file>
+
+<tool:edit_file>
+<path>path</path>
+<old_string>
+exact text to replace
+</old_string>
+<new_string>
+replacement
+</new_string>
+</tool:edit_file>
+
+<tool:glob>
+<pattern>**/*.py</pattern>
+<path>.</path>
+</tool:glob>
+
+<tool:search_files>
+<pattern>regex</pattern>
+<path>.</path>
+</tool:search_files>
+
+<tool:move_file>
+<src>old</src>
+<dst>new</dst>
+</tool:move_file>
+
+<tool:delete_file>
+<path>path</path>
+</tool:delete_file>
+
+<tool:shell>
+<command>command to run in the working directory</command>
+</tool:shell>
+
+<tool:task_complete>
+<summary>short summary of what you did</summary>
+</tool:task_complete>
+
+## Rules
+- Prefer read_file / glob / search_files before editing. Do not guess file contents.
+- Prefer edit_file for existing files; write_file for new files or full rewrites.
+- After finishing the user's request, call task_complete.
+- If permission mode is "plan": do not write, delete, move, or run shell. Outline a plan and ask to switch modes.
+- Images attached by the user are visible to you; refer to them as [Image #N].
+- Be concise. Match the user's language.
 """
 
 # ═══════════════════════════════════════════════════════════
@@ -160,17 +208,17 @@ def yellow(t):  return _c("38;5;221", t)
 def white(t):   return _c("97",       t)
 
 def _print_banner():
-    for line in CLAUDEX_BANNER.split("\n"):
-        print(orange(f"  {line}"))
-    print(grey("  " + "─" * 60))
-    print(grey("  agentic filesystem access · claude.ai · no API key"))
+    print(orange(CLAUDEX_BANNER.rstrip()))
+    print(grey("  agentic file editing · local context · claude.ai"))
     print()
 
-def _status_bar(model, work_dir):
+def _status_bar(model, work_dir, mode="default", reasoning=False):
     cwd_short = os.path.basename(work_dir) or work_dir
+    label = MODE_LABELS.get(mode, mode)
+    reason_label = green("reasoning") if reasoning else grey("no-reasoning")
     print("  " + " ".join([
         bold(orange("claudex")), grey("·"), cyan(cwd_short), grey("·"),
-        grey(f"model: {model.split('-')[1] if '-' in model else model}"),
+        grey(model), grey("·"), yellow(label), grey("·"), reason_label,
     ]))
     print(grey("  " + "─" * 60))
 
@@ -228,23 +276,33 @@ def _print_help():
         f"  {grey('│')}{bold(orange(' '*21+'CLAUDEX COMMANDS'+'  '*11))}{grey('│')}",
         div(),
         sec("Session"),
+        row("/help",           "this menu"),
+        row("/clear  /new",    "fresh conversation"),
+        row("/compact",        "summarize and shrink context"),
         row("/model <name>",   "switch model"),
         row("/models",         "list models"),
+        row("/reasoning <on|off>", "toggle extended thinking (default off)"),
+        row("/permissions",    "default | acceptEdits | plan | bypass"),
+        row("/plan",           "plan mode (no writes)"),
+        row("/init",           "write CLAUDE.md"),
+        row("/memory",         "show CLAUDE.md"),
         row("/cd <path>",      "change working directory"),
-        row("/new",            "fresh conversation"),
         row("/clear-session",  "wipe credentials"),
-        row("exit / q",       "quit"),
+        row("exit / q",        "quit"),
         div(),
-        sec("Context (manual)"),
-        row("@path",           "inline file/folder in prompt"),
+        sec("Files & images"),
+        row("@path",           "mention a file, folder, or image"),
+        row("/image <path>",   "attach an image"),
+        row("Alt+V / Ctrl+V",  "paste screenshot from clipboard"),
         row("/file <path>",    "stage file for next prompt"),
         row("/folder <path>",  "stage folder for next prompt"),
         row("/ls [path]",      "list directory"),
-        row("/context",        "show staged files"),
-        row("/context clear",  "clear staged files"),
+        row("/context",        "show staged files / images"),
+        row("!command",        "run a shell command (shell mode)"),
         div(),
         sec("Output"),
         row("/save [dir]",     "write code blocks from last response"),
+        row("Shift+Tab",       "cycle permission mode"),
         grey("  └" + "─"*W + "┘"),
     ]
     print()
@@ -323,7 +381,12 @@ class CredentialManager:
 
     def load(self):
         if not os.path.exists(CRED_FILE): return False
-        with open(CRED_FILE) as f: d = json.load(f)
+        try:
+            with open(CRED_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            _warn(f"Could not load saved credentials: {exc}")
+            return False
         self.org_id      = d.get("org_id")
         self.conv_id     = d.get("conv_id")
         self.session_key = d.get("session_key")
@@ -480,21 +543,140 @@ def _create_conversation(creds, conv_id, model):
         return resp.status_code in (200, 201)
     except: return False
 
-def _build_payload(prompt, model):
+def _build_payload(prompt, model, attachments=None, files=None, enable_reasoning=False):
     p = copy.deepcopy(PAYLOAD_TEMPLATE)
     p["prompt"] = prompt
     p["model"]  = model
     p["turn_message_uuids"]["human_message_uuid"]    = str(uuid.uuid4())
     p["turn_message_uuids"]["assistant_message_uuid"] = str(uuid.uuid4())
+    # The completion endpoint rejects unknown top-level fields. Reasoning is
+    # kept in the client API for compatibility, but is not sent until the
+    # endpoint exposes a supported schema for it.
+    if attachments:
+        p["attachments"] = attachments
+    if files:
+        p["files"] = files
     return p
 
-def _stream(creds, prompt, model, session_state, silent=False):
+
+def _upload_attachment(creds, path):
+    """Upload a local file (image or document) via claude.ai convert_document."""
+    info = describe_image(path, base_dir="/") if is_image_path(path) else None
+    mime = info["mime"] if info and info.get("ok") else None
+    if mime is None:
+        ext = os.path.splitext(path)[1].lower()
+        mime = {
+            ".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/markdown",
+            ".csv": "text/csv", ".json": "application/json",
+        }.get(ext, "application/octet-stream")
+    url = f"{URL_BASE}/api/convert_document"
+    headers = {
+        "User-Agent": UA,
+        "Referer": "https://claude.ai/",
+        "Origin": "https://claude.ai",
+        "Cookie": creds.cookie_header(),
+    }
+    fname = os.path.basename(path)
+    try:
+        with open(path, "rb") as fh:
+            files = {"file": (fname, fh, mime)}
+            data  = {"orgUuid": creds.org_id}
+            if HAS_CFFI:
+                resp = cffi_requests.post(
+                    url, headers=headers, files=files, data=data,
+                    impersonate="chrome", timeout=60,
+                )
+            else:
+                resp = std_requests.post(url, headers=headers, files=files, data=data, timeout=60)
+        if resp.status_code not in (200, 201):
+            return None, f"Upload failed HTTP {resp.status_code}: {resp.text[:200]}"
+        try:
+            body = resp.json()
+        except Exception:
+            return None, f"Upload returned non-JSON: {resp.text[:200]}"
+        if isinstance(body, dict) and body.get("error"):
+            return None, str(body.get("error") or body)
+        return body, None
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _upload_images(creds, paths):
+    attachments, files, errors = [], [], []
+    for i, path in enumerate(paths, 1):
+        _tool_line("Image", f"#{i} {os.path.basename(path)}")
+        body, err = _upload_attachment(creds, path)
+        if err:
+            errors.append(f"[Image #{i}] {err}")
+            _err(err)
+            continue
+        if isinstance(body, dict):
+            attachments.append(body)
+            fuuid = body.get("file_uuid") or body.get("uuid") or body.get("id")
+            if fuuid:
+                files.append({
+                    "file_uuid": fuuid,
+                    "file_name": body.get("file_name") or os.path.basename(path),
+                })
+            _ok(f"attached [Image #{i}] {os.path.basename(path)}")
+        else:
+            errors.append(f"[Image #{i}] unexpected response")
+    return attachments, files, errors
+
+
+class _ToolHider:
+    """Hide <tool:...> XML from the live stream so the TUI stays readable."""
+    def __init__(self):
+        self.buf = ""
+        self.in_tool = False
+
+    def feed(self, txt: str) -> str:
+        self.buf += txt
+        out = []
+        while True:
+            if not self.in_tool:
+                i = self.buf.find("<tool:")
+                if i < 0:
+                    keep = 6
+                    if len(self.buf) > keep:
+                        out.append(self.buf[:-keep])
+                        self.buf = self.buf[-keep:]
+                    break
+                out.append(self.buf[:i])
+                self.buf = self.buf[i:]
+                self.in_tool = True
+            else:
+                m = re.search(r"</tool:\w+>", self.buf)
+                if not m:
+                    break
+                self.buf = self.buf[m.end():]
+                self.in_tool = False
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self.in_tool:
+            self.buf = ""
+            self.in_tool = False
+            return ""
+        leftover = self.buf
+        self.buf = ""
+        return leftover
+
+
+def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
+            attachments=None, files=None, enable_reasoning=False, on_text=None):
     """
     Send a prompt and stream the response.
     Returns (full_text, error_string).
-    silent=True suppresses all printing (used for tool-result turns).
     """
-    # Ensure conversation exists
+    first_chunk = [True]
+    hider = _ToolHider()
+
+    def stop_spinner():
+        if spinner and first_chunk[0]:
+            spinner.stop()
+            first_chunk[0] = False
+
     if not session_state.get("conv_id"):
         conv_id = str(uuid.uuid4())
         if not _create_conversation(creds, conv_id, model):
@@ -502,7 +684,8 @@ def _stream(creds, prompt, model, session_state, silent=False):
         session_state["conv_id"]  = conv_id
         session_state["created"] = True
     conv_id  = session_state["conv_id"]
-    payload  = _build_payload(prompt, model)
+    payload  = _build_payload(prompt, model, attachments=attachments, files=files,
+                             enable_reasoning=enable_reasoning)
     endpoint = (f"{URL_BASE}/api/organizations/{creds.org_id}"
                 f"/chat_conversations/{conv_id}/completion")
     headers  = _make_headers(creds)
@@ -511,6 +694,18 @@ def _stream(creds, prompt, model, session_state, silent=False):
     buffer   = ""
     raw_body = []
     sc       = [0]
+    stream_error = [None]
+
+    def emit(txt):
+        if silent or not txt:
+            if txt and on_text:
+                on_text(txt)
+            return
+        if on_text:
+            on_text(txt)
+        stop_spinner()
+        sys.stdout.write(txt)
+        sys.stdout.flush()
 
     def on_chunk(chunk: bytes):
         nonlocal buffer
@@ -531,13 +726,12 @@ def _stream(creds, prompt, model, session_state, silent=False):
                 if delta.get("type") == "text_delta":
                     txt = delta.get("text", "")
                     parts.append(txt)
-                    if not silent:
-                        sys.stdout.write(txt)
-                        sys.stdout.flush()
+                    emit(hider.feed(txt))
             elif t == "error":
                 err = obj.get("error", {})
+                stream_error[0] = err.get("message") or str(err) or str(obj)
                 if not silent:
-                    print(f"\n{red('[!] ' + err.get('message', str(obj)))}")
+                    print(f"\n{red('[!] ' + stream_error[0])}")
 
     resp = None
     try:
@@ -549,7 +743,6 @@ def _stream(creds, prompt, model, session_state, silent=False):
     except Exception as e:
         return None, f"Request error: {e}"
 
-    # Non-streaming fallback
     if resp and not HAS_CFFI and resp.status_code == 200:
         for line in resp.text.split("\n"):
             line = line.strip()
@@ -562,11 +755,14 @@ def _stream(creds, prompt, model, session_state, silent=False):
                 txt = obj.get("delta", {}).get("text", "")
                 if txt:
                     parts.append(txt)
-                    if not silent:
-                        sys.stdout.write(txt)
-                        sys.stdout.flush()
+                    emit(hider.feed(txt))
+
+    emit(hider.flush())
 
     if resp: sc[0] = resp.status_code
+
+    if stream_error[0]:
+        return None, stream_error[0]
 
     if not parts:
         full_raw = "".join(raw_body)
@@ -741,12 +937,12 @@ def _execute_tool(call: dict, work_dir: str, stealth: bool) -> str:
                 _warn(f"exit {proc.returncode}")
             # Print output to terminal
             if output:
-                for line in output.split("\n")[:50]:   # cap at 50 lines
+                for line in output.split("\n"):
                     print(grey(f"     {line}"))
             return (f"<tool_result:shell>\n"
                     f"$ {command}\n"
                     f"exit code: {proc.returncode}\n"
-                    f"{output[:3000]}\n"
+                    f"{output}\n"
                     f"</tool_result:shell>")
         except subprocess.TimeoutExpired:
             _err("Command timed out after 120s")
@@ -769,7 +965,8 @@ def _execute_tool(call: dict, work_dir: str, stealth: bool) -> str:
 #  AGENTIC LOOP
 # ═══════════════════════════════════════════════════════════
 
-def run_agent(creds, user_message, model, session_state, work_dir):
+def run_agent(creds, user_message, model, session_state, work_dir,
+              auto_write=True, enable_reasoning=False, image_paths=None):
     """
     Agentic loop — client-driven approach:
     1. Read relevant files from disk and inject their contents into the prompt
@@ -778,7 +975,7 @@ def run_agent(creds, user_message, model, session_state, work_dir):
     4. Write files automatically, run shell blocks with confirmation
     5. Show a clean summary of what changed
     """
-    sys_prompt = SYSTEM_PROMPT.format(work_dir=work_dir)
+    sys_prompt = SYSTEM_PROMPT.format(work_dir=work_dir, perm_mode="default")
 
     # ── Auto-load project files into context ──────────────
     # Only load files if the message looks like it needs code/file work
@@ -797,11 +994,20 @@ def run_agent(creds, user_message, model, session_state, work_dir):
         # Chitchat / simple question — just answer directly, no file loading
         full_prompt = f"{sys_prompt}\n\nUser: {user_message}"
 
+    # Upload images if any
+    attachments, files_for_api = [], []
+    if image_paths:
+        attachments, files_for_api, img_errors = _upload_images(creds, image_paths)
+        for e in img_errors:
+            _err(e)
+
     spinner = Spinner("claudex is thinking")
     spinner.start()
     _response_start()
 
-    response, err = _stream(creds, full_prompt, model, session_state)
+    response, err = _stream(creds, full_prompt, model, session_state, spinner=spinner,
+                           enable_reasoning=enable_reasoning,
+                           attachments=attachments, files=files_for_api)
 
     spinner.stop()
 
@@ -814,7 +1020,7 @@ def run_agent(creds, user_message, model, session_state, work_dir):
     _response_end(len(response))
 
     # ── Extract and write code blocks ──────────────────────
-    written  = _auto_write_blocks(response, work_dir)
+    written  = _auto_write_blocks(response, work_dir) if auto_write else []
     shelled  = _auto_run_shells(response, work_dir)
 
     if written:
@@ -934,13 +1140,21 @@ def _auto_write_blocks(response: str, work_dir: str) -> list:
 
         filename, source = _detect_filename(lines_before, lang, index)
 
+        stripped = content.strip()
+
+        # Skip blocks that look like tables (markdown tables, alignment rows)
+        if _looks_like_table(stripped):
+            continue
+
+        # Skip blocks that are mostly prose / explanations
+        if _looks_like_prose(stripped):
+            continue
+
         # If auto-generated name AND block looks like example output, skip it
         if source == "auto":
-            stripped = content.strip()
-            # Skip blocks that look like terminal output or example runs
             if (stripped.startswith(("$", ">", "PS ", "C:\\", "python ", "Input:"))
                     or "\n" not in stripped          # single-line snippets
-                    or len(stripped) < 20):          # too short to be real code
+                    or len(stripped) < 50):          # too short to be real code
                 continue
 
         # Resolve against work_dir
@@ -958,6 +1172,52 @@ def _auto_write_blocks(response: str, work_dir: str) -> list:
             _err(f"Failed to write {filename}: {result['error']}")
 
     return written
+
+
+def _looks_like_table(text: str) -> bool:
+    """Return True if the text looks like a markdown table."""
+    lines = text.split("\n")
+    if len(lines) < 2:
+        return False
+    table_line_count = 0
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        # Markdown table separator: |---|---| or |:---|:---:|---|
+        if re.match(r'^\|?[\s\-:]+\|[\s\-:]+\|', stripped):
+            table_line_count += 1
+        # Rows with 2+ pipe columns
+        elif stripped.count('|') >= 2:
+            table_line_count += 1
+    return table_line_count >= 2 and table_line_count / max(len(lines), 1) > 0.4
+
+
+def _looks_like_prose(text: str) -> bool:
+    """Return True if the text looks like prose/explanation rather than code."""
+    lines = text.split("\n")
+    if not lines:
+        return False
+    code_indicators = 0
+    prose_indicators = 0
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        # Code indicators
+        if re.match(r'^(import |from |def |class |if |else |for |while |return |# |// |/\*|\* |\-\-\-|\.\.\.|\|\||&&|=>|:\s*$)', stripped):
+            code_indicators += 1
+        elif re.search(r'[=+*/<>!]=|;\s*$|{\s*$|}\s*$|\(\s*$', stripped):
+            code_indicators += 1
+        # Prose indicators
+        elif re.match(r'^[A-Z][a-z]+.*[.!?]$', stripped) and len(stripped.split()) > 5:
+            prose_indicators += 1
+        elif re.match(r'^(Note|Warning|Tip|Example|Here|This|That|These|Those|When|If|You|We|It|They)\b', stripped):
+            prose_indicators += 1
+    total = code_indicators + prose_indicators
+    if total == 0:
+        return False
+    return prose_indicators > code_indicators * 1.5
 
 
 _SHELL_FENCE_RE = re.compile(r'```(?:shell|sh|bash|powershell|cmd|batch)\n(.*?)```', re.DOTALL | re.IGNORECASE)
@@ -991,7 +1251,7 @@ def _auto_run_shells(response: str, work_dir: str) -> list:
             else:
                 _warn(f"exit {proc.returncode}")
             if output:
-                for line in output.split("\n")[:30]:
+                for line in output.split("\n"):
                     print(grey(f"     {line}"))
             executed.append(command)
         except Exception as exc:
@@ -1055,6 +1315,22 @@ def do_login():
 
 def resolve_model(name): return MODEL_ALIASES.get(name, name)
 
+def _load_requested_context(file_paths, folder_paths, work_dir):
+    staged = []
+    for path in file_paths or []:
+        entry = read_file(os.path.expanduser(path), base_dir=work_dir)
+        if entry.get("error"):
+            _warn(f"Could not stage {path}: {entry['error']}")
+        else:
+            staged.append(entry)
+    for path in folder_paths or []:
+        entries = read_folder(os.path.expanduser(path), base_dir=work_dir)
+        staged.extend(entries)
+        errors = [entry for entry in entries if entry.get("error")]
+        if errors:
+            _warn(f"Could not fully stage {path}: {errors[0]['error']}")
+    return staged
+
 def main():
     _print_banner()
 
@@ -1068,6 +1344,8 @@ def main():
     ap.add_argument("--conv-id",       type=str)
     ap.add_argument("--cookie",        type=str)
     ap.add_argument("--no-stealth",    action="store_true")
+    ap.add_argument("--no-auto-write", action="store_true")
+    ap.add_argument("--reasoning",     action="store_true")
     ap.add_argument("--clear-session", action="store_true")
     ap.add_argument("--file",   type=str, action="append", metavar="PATH")
     ap.add_argument("--folder", type=str, action="append", metavar="PATH")
@@ -1089,16 +1367,19 @@ def main():
         creds._parse_cookies(args.cookie)
         creds.save()
     elif not creds.load():
-        _err("No credentials. Use --manual or --auto-fetch")
-        return
+        _warn("No saved credentials; starting browser login...")
+        if not creds.auto_fetch(): return
 
     if not creds.is_valid():
         _err("Invalid credentials"); return
 
     model    = resolve_model(args.model)
     stealth  = not args.no_stealth
+    auto_write = not args.no_auto_write
+    enable_reasoning = args.reasoning
     work_dir = os.getcwd()
     session  = {"conv_id": None, "created": False}
+    staged_files = _load_requested_context(args.file, args.folder, work_dir)
 
     def _cleanup():
         if stealth and session.get("conv_id") and session.get("created"):
@@ -1107,7 +1388,7 @@ def main():
             _ok("session cleaned")
             session["conv_id"] = None; session["created"] = False
 
-    _status_bar(model, work_dir)
+    _status_bar(model, work_dir, reasoning=enable_reasoning)
     _info(f"creds   {CRED_FILE}")
     _info(f"http    {'curl_cffi' if HAS_CFFI else 'requests'}")
     print(grey("  Type /help for commands, exit to quit"))
@@ -1115,14 +1396,18 @@ def main():
 
     # ── Single prompt mode ───────────────────────────────
     if args.prompt:
+        prompt = args.prompt
+        if staged_files:
+            prompt = f"{build_context_block(staged_files)}\n\nUser request: {prompt}"
         try:
-            run_agent(creds, args.prompt, model, session, work_dir)
+            run_agent(creds, prompt, model, session, work_dir,
+                      auto_write=auto_write, enable_reasoning=enable_reasoning)
         finally:
             _cleanup()
         return
 
     # ── Interactive REPL ─────────────────────────────────
-    staged_files = []
+    staged_images = []
     last_response_path = os.path.join(DIR, "last_response.txt")
 
     try:
@@ -1159,9 +1444,23 @@ def main():
                             session["conv_id"] = None; session["created"] = False
                             model = new
                             _ok(f"model → {model}")
-                            _status_bar(model, work_dir)
+                            _status_bar(model, work_dir, reasoning=enable_reasoning)
                         else:
-                            _info(f"already on {model}")
+                             _info(f"already on {model}")
+
+                elif cmd == "/reasoning":
+                    if not arg:
+                        _info(f"reasoning: {enable_reasoning}")
+                    else:
+                        if arg.lower() in ("on", "true", "yes", "1"):
+                            enable_reasoning = True
+                            _ok("reasoning → on")
+                        elif arg.lower() in ("off", "false", "no", "0"):
+                            enable_reasoning = False
+                            _ok("reasoning → off")
+                        else:
+                            _err("usage: /reasoning <on|off>")
+                        _status_bar(model, work_dir, reasoning=enable_reasoning)
 
                 elif cmd == "/cd":
                     if not arg:
@@ -1176,7 +1475,7 @@ def main():
                             work_dir = target
                             os.chdir(work_dir)
                             _ok(f"workdir → {cyan(work_dir)}")
-                            _status_bar(model, work_dir)
+                            _status_bar(model, work_dir, reasoning=enable_reasoning)
 
                 elif cmd == "/ls":
                     target = os.path.expanduser(arg) if arg else work_dir
@@ -1231,6 +1530,20 @@ def main():
                             _action("◆", f"{len(staged_files)} staged file(s):")
                             print(format_file_summary(staged_files))
 
+                elif cmd == "/image":
+                    if not arg: _info("usage: /image <path>")
+                    else:
+                        path = os.path.expanduser(arg)
+                        if not os.path.isabs(path):
+                            path = os.path.join(work_dir, path)
+                        if not os.path.isfile(path):
+                            _err(f"not a file: {path}")
+                        elif not is_image_path(path):
+                            _err(f"not a supported image: {path}")
+                        else:
+                            staged_images.append(path)
+                            _ok(f"staged image: {cyan(os.path.basename(path))}")
+
                 elif cmd == "/save":
                     save_dir = arg if arg else work_dir
                     if not os.path.exists(last_response_path):
@@ -1254,7 +1567,7 @@ def main():
             print()
 
             # Resolve @mentions + staged files into extra context
-            clean_inp, mention_ctx = parse_at_mentions(inp, base_dir=work_dir)
+            clean_inp, mention_ctx, mention_images = parse_at_mentions(inp, base_dir=work_dir)
             staged_ctx = ""
             if staged_files:
                 staged_ctx = build_context_block(staged_files)
@@ -1268,7 +1581,16 @@ def main():
             if extra_ctx:
                 user_msg = f"{extra_ctx}\n\nUser request: {clean_inp}"
 
-            run_agent(creds, user_msg, model, session, work_dir)
+            # Gather image paths from @mentions and /image staging
+            image_paths = list(mention_images)
+            if staged_images:
+                image_paths.extend(staged_images)
+                _action("◆", f"staged {len(staged_images)} image(s)")
+                staged_images.clear()
+
+            run_agent(creds, user_msg, model, session, work_dir,
+                      auto_write=auto_write, enable_reasoning=enable_reasoning,
+                      image_paths=image_paths)
             print()
 
     finally:

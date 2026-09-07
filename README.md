@@ -110,6 +110,26 @@ pip install -r requirements.txt
 
 ## 🚀 Usage
 
+### Launch Modes
+
+The original command remains available:
+
+```powershell
+claudex
+```
+
+Explicit modes are also available on Windows:
+
+```powershell
+claudex-cli       # terminal coding assistant
+claudex-gateway   # local Anthropic-compatible gateway
+```
+
+When the official `claude` executable is installed, `claudex` and
+`claudex-cli` start the local gateway, set `ANTHROPIC_BASE_URL`, and launch
+Claude Code as the frontend. Without it, they preserve the native Claudex CLI
+fallback. Project instructions can be placed in `CLAUDEX.md`.
+
 ### Step 1 — Extract Credentials (one-time)
 
 **Option A — Auto-Fetch (recommended)**
