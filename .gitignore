@@ -1,14 +1,28 @@
-# Session credentials (contains session keys, cookies, org IDs)
+# ── Credentials (NEVER commit these) ─────────────────────
 claude_session.json
-
-# Browser profile (contains session cookies/auth)
 claude_profile/
 
-# Response cache
+# ── Runtime output ────────────────────────────────────────
 last_response.txt
 batch_results.json
 
-# Python
+# ── Python ────────────────────────────────────────────────
 __pycache__/
 *.pyc
 *.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# ── Virtual environments ──────────────────────────────────
+venv/
+.venv/
+env/
+.env
+
+# ── OS junk ───────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
