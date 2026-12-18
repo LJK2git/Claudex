@@ -11,7 +11,7 @@
 
 **Project-folder context · Scoped file write-back · claude.ai — no API key required**
 
-A reverse-engineered CLI client for Claude.ai that sends your local project to Claude in the conversation. Run it from a project folder, and Claudex uploads the project as a zip archive, asks Claude for changes, and writes only the changed files Claude returns back into that folder — with per-file confirmation by default.
+A reverse-engineered CLI client for Claude.ai that sends your local project to Claude in the conversation. Run it from a project folder, and Claudex uploads the project as a zip archive, lets Claude edit it in the code execution sandbox, downloads the edited archive, and writes only the changed files back into that folder — with per-file confirmation by default.
 
 > ⚠️ **Disclaimer:** This project is strictly for educational and security research purposes. It demonstrates reverse engineering techniques applied to a public-facing AI service. No API key required — uses browser session replay. Use responsibly.
 
@@ -34,7 +34,7 @@ All requests are processed by Claude.ai's official backend and are fully tied to
 
 CLAUDEX captures Claude.ai browser session credentials (cookies, org ID) and replays them via direct HTTP calls to the internal REST API. It streams responses in real-time using Server-Sent Events (SSE) — exactly like the browser does, but from your terminal.
 
-On top of that, it adds a **local file context layer**: load files and folders into Claude's context window, use `@path` mentions inline in prompts, and in project mode Claude returns changed files as `<file path="...">` blocks that Claudex writes back into the project.
+On top of that, it adds a **local file context layer**: load files and folders into Claude's context window, use `@path` mentions inline in prompts, and in project mode Claude edits the project in its code execution sandbox and returns an edited zip archive that Claudex applies back into the project.
 
 ```
 ┌──────────────┐     ┌───────────────┐     ┌──────────────┐
@@ -51,7 +51,7 @@ On top of that, it adds a **local file context layer**: load files and folders i
 3. **Session Replay** — Sends prompts to `/api/organizations/{org_id}/chat_conversations/{conv_id}/completion` with captured cookies
 4. **SSE Streaming** — Parses `content_block_delta` events in real-time for word-by-word terminal output
 5. **File Context** — Reads local files/folders and injects their contents into prompts as structured context blocks
-6. **Project Mode** — Sends the project folder snapshot, instructs Claude to return only changed files as `<file path="...">` blocks, and writes them back inside the project directory
+6. **Project Mode** — Uploads the project folder as a zip, has Claude edit it in code execution and zip the result, then downloads and applies changed files inside the project directory
 
 ---
 
@@ -62,7 +62,7 @@ On top of that, it adds a **local file context layer**: load files and folders i
 | **Streaming** | Incremental response streaming via SSE |
 | **Local File Context** | Read single files or entire folder trees into Claude's context |
 | **@mention Syntax** | Type `@src/main.py` in an interactive prompt to inject that file inline |
-| **Project Mode** | Uploads a whole project folder as a zip archive, gets only changed files back, writes them into the project |
+| **Project Mode** | Uploads a whole project folder as a zip archive, downloads Claude's edited archive, writes changed files into the project |
 | **Token-Lean Prompt** | Project mode skips tool schemas, shell access and machine-wide context |
 | **Scoped Writes** | Project writes only accept relative paths inside the project directory |
 | **Write Confirmation** | Per-file `y/N` prompt before anything touches disk (unless auto mode) |
@@ -122,9 +122,10 @@ python /path/to/Claudex/claude_ai_client.py
 ```
 
 It starts in **project mode** (`project_mode: true`): every prompt uploads the
-current project folder to Claude as a zip archive, and the files Claude returns
-are written back into that folder. If zip upload is unavailable, it falls back
-to sending the project as inline text.
+current project folder to Claude as a zip archive, Claude edits it in the code
+execution sandbox and zips the result, and Claudex writes the changed files
+back into that folder. If zip upload is unavailable, it falls back to sending
+the project as inline text.
 
 Optional Windows batch helpers are included: `claudex.bat` / `claudex-cli.bat`
 run `claudex_launcher.py`, and `claudex-gateway.bat` runs the local gateway.
@@ -336,9 +337,9 @@ These are the slash commands implemented by the native CLI:
 ## 📦 Project Mode (default)
 
 Project mode is the intended workflow: talk to Claude about your project, upload
-the whole project folder as a zip archive, and write the updated files Claude
-returns back into that folder. Claude uses code execution to unzip and inspect
-the project, then returns only changed files.
+the whole project folder as a zip archive, and let Claude edit it in the code
+execution sandbox. Claudex then downloads the edited archive and writes the
+changed files back into your folder.
 
 ```bash
 cd ~/code/my-project
@@ -352,33 +353,38 @@ python /path/to/Claudex/claude_ai_client.py
    symlinks that point outside the project are skipped.
 2. The zip is uploaded into the conversation's code execution sandbox (requires
    Claude's **Code execution and file creation** capability, enabled by default
-   on most plans). A short edit-focused prompt and your request are sent to
-   Claude. Legacy tool XML, shell instructions, and machine-wide context are
-   not included.
-3. Claude returns **only changed files**, using full-file blocks:
-
-   ```text
-   <file path="src/main.py">
-   complete updated file contents
-   </file>
-   ```
-
-4. Claudex writes those files back into the project. In manual mode (default)
-   it asks `Write <path>? [y/N]` for each file; with `/auto on` (or
+   on most plans). Claudex instructs Claude to unzip it under
+   `/home/claude/project`, edit the files there with shell/file tools, and
+   create a result zip at a per-conversation path such as
+   `/home/claude/claudex-result-<conversation>.zip`. Legacy tool XML, shell
+   instructions, and machine-wide context are not included.
+3. Claude works in the sandbox and replies with a brief summary, so large files
+   (like a 250 KB `App.swift`) are not regenerated token-by-token in the chat
+   response. This keeps requests well inside the timeout.
+4. Claudex downloads the result zip from the sandbox
+   (`/wiggle/download-file?path=...`) and writes only files that actually
+   changed or were created. In manual mode (default) it asks
+   `Write <path>? [y/N]` for each changed file; with `/auto on` (or
    `auto_mode: true`) it writes without asking.
 
 If zipping or the sandbox upload fails, project mode automatically falls back to
-sending the project as inline text context. Disable zip upload with
-`--set project_zip=false` or `/settings project_zip off`.
+sending the project as inline text context (and Claude returns full-file
+`<file path="...">` blocks, as before). If the result zip cannot be downloaded,
+Claudex falls back to explicit `<file>` blocks in the response, if any. Disable
+zip upload with `--set project_zip=false` or `/settings project_zip off`.
 
 ### Project boundaries and limits
 
 - Writes only accept relative paths inside the project directory. `../`
-  traversals, absolute paths, and symlink escapes are refused.
-- Only the files Claude returns are written; unchanged files are left alone.
-- If Claude does not use `<file>` blocks, Claudex falls back to filename-hinted
-  markdown code blocks, still restricted to the project directory and still
-  confirmed per file in manual mode.
+  traversals, absolute paths, symlink entries, and escapes through local
+  symlinks are refused.
+- Archive entries in ignored directories/files (`.git/`, `node_modules/`,
+  lockfiles, etc.) are skipped, and unchanged files are left alone.
+- Extracted files are size-capped (50 MB per file, 200 MB per archive).
+- If the inline-text fallback returns `<file>` blocks they are applied directly;
+  otherwise Claudex falls back to filename-hinted markdown code blocks, still
+  restricted to the project directory and still confirmed per file in manual
+  mode.
 - Each project prompt uses a fresh claude.ai conversation; when stealth is on,
   that conversation is cleaned up after the prompt (and on exit).
 - Zip mode includes up to 50 MB per file and 200 MB uncompressed per project.
@@ -585,11 +591,12 @@ claude_ai_client.py
 ├── Payload Builder       — Fresh UUIDs + dynamic timezone per request
 ├── HTTP Engine           — curl_cffi with Chrome TLS impersonation (requests fallback)
 ├── SSE Stream Parser     — Real-time content_block_delta extraction (text + thinking summaries)
-├── Project Mode          — run_project() + _write_project_changes() (scoped <file> writeback)
+├── Project Mode          — run_project() + _apply_project_zip() (sandbox zip writeback)
 ├── Session Cleanup       — Deletes Claudex-created conversations when stealth is on
 └── REPL                  — All interactive commands
-    ├── run_project()     — Snapshot project, send prompt, write changed files back
-    ├── _write_project_changes() — Parse <file path="..."> blocks and write them safely
+    ├── run_project()     — Upload zip, send prompt, download result zip, apply changed files
+    ├── _apply_project_zip() — Safely write changed/new files from sandbox result zip
+    ├── _write_project_changes() — Fallback: parse <file path="..."> blocks safely
     └── run_agent()       — Legacy /project off mode (markdown blocks + optional shell)
 
 local_context.py
@@ -623,7 +630,7 @@ local_context.py
 
 - Manual mode (default) asks `Write <path>? [y/N]` for every file before writing
 - Project mode only writes relative paths inside the project directory; `../`, absolute paths, and symlink escapes are refused
-- Project mode never executes local shell commands or tool calls from Claude's response; the uploaded zip is only unpacked inside Claude's code execution sandbox
+- Project mode never executes local shell commands or tool calls from Claude's response; the uploaded zip is only unpacked inside Claude's code execution sandbox, and the downloaded result archive is validated entry-by-entry before writing
 - Each write shows the target path and line count
 
 ---

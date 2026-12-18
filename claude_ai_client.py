@@ -14,8 +14,9 @@ Claude autonomously:
 
 No API key required — uses browser session replay.
 """
-import argparse, json, os, re, sys, uuid, time, copy, subprocess, shutil, threading
-import datetime, socket, stat
+import argparse, io, json, os, re, sys, uuid, time, copy, subprocess, shutil, threading
+import datetime, socket, stat, zipfile
+import urllib.parse
 
 if sys.platform == "win32":
     try:
@@ -34,6 +35,7 @@ from local_context import (
     read_folder, build_context_block, create_project_zip,
     parse_at_mentions, extract_code_blocks, write_files,
     format_file_summary, load_claude_md, describe_image, is_image_path,
+    IGNORE_DIRS, IGNORE_FILES, MAX_ARCHIVE_FILE_BYTES, MAX_ARCHIVE_TOTAL_BYTES,
 )
 from cli_ui import (
     ClaudeCodePrompt, print_welcome, cycle_permission_mode, MODE_LABELS,
@@ -194,20 +196,11 @@ Guidelines:
 
 PROJECT_ZIP_SYSTEM_PROMPT = """\
 You are a coding assistant helping with a project.
-The project is attached as `{zip_name}` at `{zip_path}`. Unzip it and inspect the files you need.
-
-Read the prompt and update the project files.
-When returning changed files, use this format:
-
-<file path="relative/path/to/file.ext">
-complete updated file contents
-</file>
-
-Guidelines:
-- Include the full updated file, not a diff or snippet.
-- Use paths relative to the project root.
-- Include only files you created or changed.
-- Return changed files as <file> blocks. If the prompt doesn't need file changes, just answer briefly.
+The project is attached as `{zip_name}` at `{zip_path}`. Work on it in the code execution sandbox:
+1. Unzip it into `/home/claude/project` (replace that folder if it already exists).
+2. Inspect and edit the files there with the available shell and file tools. Make the requested changes on disk.
+3. Before finishing, zip the edited project contents to `{result_path}` with the files at the archive root (for example `cd /home/claude/project && zip -qr {result_path} .`; use Python's zipfile if `zip` is unavailable).
+4. Reply with a brief summary of what changed. Do not paste whole files in your reply.
 """
 
 # ═══════════════════════════════════════════════════════════
@@ -1003,6 +996,32 @@ def _upload_to_code_execution(creds, conv_id, path):
     return _post_multipart_file(creds, url, path, timeout=120)
 
 
+def _download_from_code_execution(creds, conv_id, path, timeout=120):
+    """Download a file from a conversation's code execution sandbox."""
+    quoted = urllib.parse.quote(path, safe="")
+    url = (f"{URL_BASE}/api/organizations/{creds.org_id}"
+           f"/conversations/{conv_id}/wiggle/download-file?path={quoted}")
+    headers = {
+        "User-Agent": UA,
+        "Referer": "https://claude.ai/",
+        "Cookie": creds.cookie_header(),
+    }
+    try:
+        if HAS_CFFI:
+            resp = cffi_requests.get(url, headers=headers,
+                                     impersonate="chrome", timeout=timeout)
+        elif std_requests:
+            resp = std_requests.get(url, headers=headers, timeout=timeout)
+        else:
+            return None, "No HTTP client available"
+    except Exception as exc:
+        return None, str(exc)
+    if resp.status_code != 200:
+        body = (resp.text or "")[:200] if hasattr(resp, "text") else ""
+        return None, f"Download failed HTTP {resp.status_code}: {body}"
+    return resp.content, None
+
+
 def _upload_images(creds, paths):
     files, errors = [], []
     for i, path in enumerate(paths, 1):
@@ -1533,6 +1552,91 @@ def _outside_project_files(staged_files: list, work_dir: str) -> list:
     return extras
 
 
+def _apply_project_zip(data: bytes, work_dir: str,
+                       confirm: bool = False) -> list:
+    """Apply changed/new files from a zip archive returned by the sandbox."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except (zipfile.BadZipFile, OSError) as exc:
+        _err(f"Edited project archive is not a valid zip: {exc}")
+        return []
+
+    with zf:
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        names = [i.filename.replace("\\", "/") for i in infos]
+        prefix = ""
+        tops = {n.split("/", 1)[0] for n in names if n}
+        if (len(tops) == 1 and names and all("/" in n for n in names)):
+            only = next(iter(tops))
+            if not os.path.exists(os.path.join(work_dir, only)):
+                prefix = only + "/"
+
+        written = []
+        total_bytes = 0
+        for info, raw_name in zip(infos, names):
+            if stat.S_ISLNK(info.external_attr >> 16):
+                continue
+            rel = raw_name[len(prefix):] if prefix and raw_name.startswith(prefix) else raw_name
+            while rel.startswith("./"):
+                rel = rel[2:]
+            parts = rel.split("/")
+            if (not rel or rel.startswith("/")
+                    or any(part in ("", ".", "..") for part in parts)):
+                _warn(f"skipped archive entry with unsafe path: {raw_name}")
+                continue
+            if parts[0] == "__MACOSX" or any(p in IGNORE_DIRS for p in parts[:-1]):
+                continue
+            if parts[-1] in IGNORE_FILES:
+                continue
+            size = info.file_size
+            if size > MAX_ARCHIVE_FILE_BYTES:
+                _warn(f"skipped oversized archive entry: {rel}")
+                continue
+            if total_bytes + size > MAX_ARCHIVE_TOTAL_BYTES:
+                _warn(f"skipped archive entry past size limit: {rel}")
+                continue
+            dest = _safe_project_path(work_dir, rel)
+            if not dest:
+                _warn(f"Refusing path outside project: {rel}")
+                continue
+            try:
+                content = zf.read(info)
+            except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+                _err(f"Failed to read archive entry {rel}: {exc}")
+                continue
+            total_bytes += len(content)
+            old = None
+            try:
+                with open(dest, "rb") as fh:
+                    old = fh.read()
+            except OSError:
+                old = None
+            if old == content:
+                continue
+            action = "overwrite" if os.path.exists(dest) else "create"
+            lines = content.count(b"\n") + 1
+            _tool_line("write_file", f"{action} from sandbox: {rel}  ({lines} lines)")
+            if confirm:
+                ans = input(
+                    f"  {orange('❯')} Write {cyan(rel)}? {grey('[y/N]')} "
+                ).strip().lower()
+                if ans not in ("y", "yes"):
+                    _info("Write skipped.")
+                    continue
+            try:
+                parent = os.path.dirname(dest)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(dest, "wb") as fh:
+                    fh.write(content)
+            except OSError as exc:
+                _err(f"Failed to write {rel}: {exc}")
+                continue
+            _ok(f"{'Updated' if old is not None else 'Created'}: {dest}")
+            written.append(dest)
+        return written
+
+
 def _write_project_changes(response: str, work_dir: str,
                            confirm: bool = False) -> list:
     """Write <file path="..."> blocks from a project-mode response."""
@@ -1590,6 +1694,7 @@ def run_project(creds, user_message, model, session_state, work_dir,
     use_zip = bool(settings.get("project_zip", True))
     attachments, files_for_api = [], []
     full_prompt = None
+    result_zip_path = None
 
     if use_zip:
         zip_info = create_project_zip(work_dir)
@@ -1627,8 +1732,9 @@ def run_project(creds, user_message, model, session_state, work_dir,
                     files_for_api.extend(img_files)
                     for e in img_errors:
                         _err(e)
+                result_zip_path = f"/home/claude/claudex-result-{conv_id}.zip"
                 full_prompt = (
-                    f"{PROJECT_ZIP_SYSTEM_PROMPT.format(zip_name=zip_name, zip_path=zip_path)}"
+                    f"{PROJECT_ZIP_SYSTEM_PROMPT.format(zip_name=zip_name, zip_path=zip_path, result_path=result_zip_path)}"
                     f"\n\nPrompt: {user_message}"
                 )
                 _ok(f"uploaded project zip: {zip_info['file_count']} file(s), "
@@ -1689,6 +1795,33 @@ def run_project(creds, user_message, model, session_state, work_dir,
         _err(err)
         return
     if not response:
+        return
+
+    if result_zip_path:
+        archive, dl_err = _download_from_code_execution(
+            creds, session_state["conv_id"], result_zip_path)
+        if not dl_err and archive:
+            written = _apply_project_zip(
+                archive, work_dir, confirm=not auto_mode)
+            if not written:
+                _info("no changed files in the edited project archive")
+            prose = _PROJECT_FILE_RE.sub("", response).strip()
+            if prose:
+                print()
+                print(grey("  " + prose.replace("\n", "\n  ")))
+            return
+        _warn(f"could not download edited project zip "
+              f"({dl_err or 'empty archive'})")
+        matched_tags = bool(_PROJECT_FILE_RE.search(response))
+        if matched_tags:
+            _write_project_changes(response, work_dir, confirm=not auto_mode)
+            prose = _PROJECT_FILE_RE.sub("", response).strip()
+        else:
+            _warn("no file changes applied")
+            prose = response.strip()
+        if prose:
+            print()
+            print(grey("  " + prose.replace("\n", "\n  ")))
         return
 
     matched_tags = bool(_PROJECT_FILE_RE.search(response))
