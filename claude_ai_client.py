@@ -175,42 +175,39 @@ replacement
 """
 
 PROJECT_SYSTEM_PROMPT = """\
-You are a coding assistant editing the project snapshot included below.
-The snapshot is your only view of the filesystem: do not call tools, run shell commands, or ask to inspect other paths on the machine.
+You are a coding assistant helping with a project.
+The project files are included below.
 
-Read the user's request and update the project files.
-Return ONLY the files you created or changed. For each file use exactly:
+Read the prompt and update the project files.
+When returning changed files, use this format:
 
 <file path="relative/path/to/file.ext">
 complete updated file contents
 </file>
 
-Rules:
+Guidelines:
 - Include the full updated file, not a diff or snippet.
 - Use paths relative to the project root.
-- Do not include unchanged files.
-- Do not wrap files in markdown fences or return explanations unless the user asks a question.
-- If the request does not need file changes, answer briefly with no <file> blocks.
+- Include only files you created or changed.
+- Return changed files as <file> blocks. If the prompt doesn't need file changes, just answer briefly.
 """
 
 PROJECT_ZIP_SYSTEM_PROMPT = """\
-You are a coding assistant editing the user's project.
-The complete project is attached as `{zip_name}` in your code execution sandbox at `{zip_path}`. Use code execution to unzip it and read whatever files you need. Do not ask to inspect paths outside the project.
+You are a coding assistant helping with a project.
+The project is attached as `{zip_name}` at `{zip_path}`. Unzip it and inspect the files you need.
 
-Read the user's request and update the project files.
-Return ONLY the files you created or changed. For each file use exactly:
+Read the prompt and update the project files.
+When returning changed files, use this format:
 
 <file path="relative/path/to/file.ext">
 complete updated file contents
 </file>
 
-Rules:
+Guidelines:
 - Include the full updated file, not a diff or snippet.
-- Use paths relative to the project root (the root of the zip).
-- Do not include unchanged files.
-- Do not return a zip archive; return only changed files as <file> blocks.
-- Do not wrap files in markdown fences or return explanations unless the user asks a question.
-- If the request does not need file changes, answer briefly with no <file> blocks.
+- Use paths relative to the project root.
+- Include only files you created or changed.
+- Return changed files as <file> blocks. If the prompt doesn't need file changes, just answer briefly.
 """
 
 # ═══════════════════════════════════════════════════════════
@@ -1450,7 +1447,7 @@ def run_agent(creds, user_message, model, session_state, work_dir,
         else:
             context_block = f"(The working directory {work_dir} appears to be empty.)"
             _info("no files found in working directory")
-        full_prompt = f"{sys_prompt}\n\n{context_block}\n\nUser request: {user_message}"
+        full_prompt = f"{sys_prompt}\n\n{context_block}\n\nPrompt: {user_message}"
     else:
         # Chitchat / simple question — just answer directly, no file loading
         full_prompt = f"{sys_prompt}\n\nUser: {user_message}"
@@ -1632,7 +1629,7 @@ def run_project(creds, user_message, model, session_state, work_dir,
                         _err(e)
                 full_prompt = (
                     f"{PROJECT_ZIP_SYSTEM_PROMPT.format(zip_name=zip_name, zip_path=zip_path)}"
-                    f"\n\nUser request: {user_message}"
+                    f"\n\nPrompt: {user_message}"
                 )
                 _ok(f"uploaded project zip: {zip_info['file_count']} file(s), "
                     f"{zip_info['total_bytes']:,} bytes")
@@ -1669,7 +1666,7 @@ def run_project(creds, user_message, model, session_state, work_dir,
 
         full_prompt = (
             f"{PROJECT_SYSTEM_PROMPT}\n\n{context_block}\n\n"
-            f"User request: {user_message}"
+            f"Prompt: {user_message}"
         )
         if image_paths:
             attachments, img_files, img_errors = _upload_images(creds, image_paths)
@@ -2183,9 +2180,9 @@ def main():
             if project_mode:
                 extras = _outside_project_files(staged_files, work_dir)
                 if extras:
-                    prompt = f"{build_context_block(extras)}\n\nUser request: {prompt}"
+                    prompt = f"{build_context_block(extras)}\n\nPrompt: {prompt}"
             else:
-                prompt = f"{build_context_block(staged_files)}\n\nUser request: {prompt}"
+                prompt = f"{build_context_block(staged_files)}\n\nPrompt: {prompt}"
         try:
             if project_mode:
                 run_project(creds, prompt, model, session, work_dir,
@@ -2515,7 +2512,7 @@ def main():
             # Build the final user message
             user_msg = clean_inp
             if extra_ctx:
-                user_msg = f"{extra_ctx}\n\nUser request: {clean_inp}"
+                user_msg = f"{extra_ctx}\n\nPrompt: {clean_inp}"
 
             # Gather image paths from @mentions and /image staging
             image_paths = list(mention_images)

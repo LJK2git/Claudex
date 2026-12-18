@@ -93,7 +93,7 @@ class ClaudexRuntime:
             if instructions:
                 context = "\n".join(filter(None, [instructions, context]))
             if context:
-                prompt = f"{context}\n\nUser request: {clean}"
+                prompt = f"{context}\n\nPrompt: {clean}"
 
             attachments, api_files = [], []
             image_paths = list(images or []) + mention_images
