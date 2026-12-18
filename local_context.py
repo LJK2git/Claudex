@@ -80,8 +80,8 @@ IGNORE_FILES = {
     "poetry.lock", "Pipfile.lock",
 }
 
-MAX_FILE_BYTES   = 200_000   # 200 KB per file
-MAX_TOTAL_CHARS  = 80_000    # total context per prompt
+MAX_FILE_BYTES   = 600_000   # ~586 KB per file
+MAX_TOTAL_CHARS  = 600_000   # total context per prompt (~150k tokens)
 MAX_FOLDER_FILES = 60
 MAX_SEARCH_RESULTS = 50
 MAX_GLOB_RESULTS = 200

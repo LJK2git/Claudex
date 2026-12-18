@@ -51,7 +51,7 @@ On top of that, it adds a full **local file context layer**: load files and fold
 3. **Session Replay** — Sends prompts to `/api/organizations/{org_id}/chat_conversations/{conv_id}/completion` with captured cookies
 4. **SSE Streaming** — Parses `content_block_delta` events in real-time for word-by-word terminal output
 5. **File Context** — Reads local files/folders and injects their contents into prompts as structured context blocks
-6. **Edit Mode** — Instructs Claude to prefix code blocks with `=== FILE: path ===` headers; client extracts and writes them back to disk
+6. **Project Mode** — Sends the project folder snapshot, instructs Claude to return only changed files as `<file path="...">` blocks, and writes them back inside the project directory
 
 ---
 
@@ -63,8 +63,10 @@ On top of that, it adds a full **local file context layer**: load files and fold
 | **Live Streaming** | Word-by-word response streaming via SSE `content_callback` |
 | **Local File Context** | Read single files or entire folder trees into Claude's context |
 | **@mention Syntax** | Type `@src/main.py` in any prompt to inject that file inline |
-| **Agentic Edit Mode** | Claude reads and edits your files; changes written back to disk |
-| **Write Confirmation** | Per-file `y/N/rename` prompt before anything touches disk |
+| **Project Mode** | Sends a whole project folder, gets only changed files back, writes them into the project |
+| **Token-Lean Prompt** | Project mode skips tool schemas, shell access and machine-wide context |
+| **Scoped Writes** | Project writes only accept relative paths inside the project directory |
+| **Write Confirmation** | Per-file `y/N` prompt before anything touches disk (unless auto mode) |
 | **Model Selection** | Switch between Haiku, Sonnet, Opus mid-conversation with `/model` |
 | **Session Memory** | Multi-turn conversations within a single session |
 | **Staged Context** | Queue files with `/file` or `/folder` for the next prompt |
@@ -112,23 +114,31 @@ pip install -r requirements.txt
 
 ### Launch Modes
 
-The original command remains available:
+The native CLI is the normal way to use Claudex:
 
-```powershell
-claudex
+```bash
+cd ~/code/my-project
+python /path/to/Claudex/claude_ai_client.py
 ```
 
-Explicit modes are also available on Windows:
+It starts in **project mode** (`project_mode: true`): every prompt sends the
+current project folder to Claude, and the files Claude returns are written back
+into that folder. No tools or shell commands are involved.
+
+Optional launchers are also available on Windows:
 
 ```powershell
 claudex-cli       # terminal coding assistant
 claudex-gateway   # local Anthropic-compatible gateway
 ```
 
-When the official `claude` executable is installed, `claudex` and
-`claudex-cli` start the local gateway, set `ANTHROPIC_BASE_URL`, and launch
-Claude Code as the frontend. Without it, they preserve the native Claudex CLI
-fallback. Project instructions can be placed in `CLAUDEX.md`.
+If a real Claude Code executable is installed, `claudex_launcher.py` starts the
+local gateway and runs Claude Code as an optional frontend; without it, the
+launcher falls back to the native CLI. The launcher checks `claude --version`
+so it skips unrelated chat CLIs named `claude`. Claude Code sessions use the
+`reasoning` and `reasoning_effort` settings, and claude.ai thinking summaries
+are streamed as thinking blocks. (claude.ai exposes one-sentence thinking
+summaries, not its full hidden chain of thought.)
 
 ### Settings
 
@@ -142,18 +152,20 @@ Cookie/account data lives at `~/.local/share/claudex/accounts.json`
 | `default_account` | `null` | account used when `--account` is not passed |
 | `default_model` | `"sonnet"` | model used when `--model` is not passed |
 | `stealth` | `true` | delete the test conversation from history on exit |
-| `auto_mode` | `false` | **manual** by default: ask before writes/commands; `true` = auto |
-| `reasoning` | `true` | enable extended thinking (`thinking_mode: auto`) |
-| `reasoning_effort` | `"high"` | thinking effort: `low`, `medium`, `high`, `max` |
+| `auto_mode` | `false` | **manual** by default: ask before writes; `true` = auto |
+| `project_mode` | `true` | send whole project folder and write only the changed files Claude returns |
+| `reasoning` | `true` | enable extended thinking (`thinking_mode: auto`) in CLI + Claude Code |
+| `reasoning_effort` | `"high"` | thinking effort: `low`, `medium`, `high`, `max` (CLI + Claude Code) |
 
 ```bash
 python claude_ai_client.py --settings                       # show settings + paths
 python claude_ai_client.py --set auto_fetch_browser=false   # change a setting
+python claude_ai_client.py --set project_mode=true          # ensure project mode is on
 ```
 
 Inside the CLI: `/settings [key value]`, `/accounts`, `/account NAME`, `/import-cookies FILE`.
-Toggle session modes with `/auto on|off`, `/thinking on|off`, `/effort low|medium|high|max`.
-The status bar shows `manual`/`auto` and `thinking off` or `thinking <effort>`.
+Toggle session modes with `/project on|off`, `/auto on|off`, `/thinking on|off`, `/effort low|medium|high|max`.
+The status bar shows `project`/`agentic`, `manual`/`auto`, and `thinking off` or `thinking <effort>`.
 Paths in `/cd`, `/ls`, `/file`, `/folder`, `/image`, `/save` and `@mentions` accept `~/...` (e.g. `~/code/blindlift`).
 
 ### Step 1 — Add Cookies / Credentials (one-time)
@@ -213,20 +225,18 @@ Running CLAUDEX from inside your project folder is important — it uses that di
 ### Step 3 — Run
 
 ```bash
-# Basic interactive chat
+# Interactive project editing (default: whole folder snapshot in, changed files back)
 python claude_ai_client.py
 
-# Start with edit mode on (Claude can read and write your files)
-python claude_ai_client.py --edit
+# Single prompt against the current project
+python claude_ai_client.py --prompt "fix the bug in src/main.py"
 
-# Load entire project as context automatically
-python claude_ai_client.py --edit --folder .
-
-# Attach specific files
+# Attach specific files as extra context
 python claude_ai_client.py --file src/main.py --file utils/helpers.py
 
-# Single prompt with file context
-python claude_ai_client.py --prompt "explain this codebase" --folder .
+# Toggle project mode off/on inside a session
+/project off
+/project on
 
 # Choose a model
 python claude_ai_client.py --model opus
@@ -237,50 +247,25 @@ python claude_ai_client.py --no-stealth
 
 ---
 
-### Interactive Session Example
+### Interactive Session Example (project mode)
 
 ```
-  ██████╗██╗      █████╗ ██╗   ██╗██████╗ ███████╗██╗  ██╗
- ██╔════╝██║     ██╔══██╗██║   ██║██╔══██╗██╔════╝╚██╗██╔╝
- ...
-  ─────────────────────────────────────────────────────────
-  agentic file editing · local context · claude.ai
+  claudex · my-project · claude-sonnet-4-6 · project · manual · thinking high
+  ────────────────────────────────────────────────────────────────────────
 
-  claudex · my-project · model: sonnet · edit
-  ────────────────────────────────────────────────────────
+  my-project ❯ fix the bug in src/main.py where parse_args crashes on empty input
 
-  my-project ❯ /folder .
-  ◆ staged 12 file(s) from .
-    src/main.py        (4.2 KB)
-    src/utils.py       (1.8 KB)
-    README.md          (0.9 KB)
-    ...
+  ◆ loading project my-project...
+  loaded 12 file(s) as context
+  ◆ write_file → overwrite: src/main.py  (52 lines)
+  ❯ Write src/main.py? [y/N] y
+  ✓ Updated: /home/user/code/my-project/src/main.py
 
-  my-project [12 staged] ❯ fix the bug in @src/main.py where parse_args crashes on empty input
-
-  ◆ attaching 12 staged file(s)
-  ╭─ claudex ───────────────────────────────────────────────
-  The issue is on line 42 — `args.input` is accessed before
-  checking if it's None. Here's the fix:
-
-  === FILE: src/main.py ===
-  ```python
-  def parse_args():
-      ...fixed code...
-  ```
-  ╰─────────────────────────────────────────────────────────
-  1,243 chars
-
-  ◆ 1 code block(s) detected
-  ❯ write to disk? [y/N] y
-    [1] overwrite: C:\my-project\src\main.py  (52 lines, python)  [detected via: header]
-        Write? [y/N/rename] y
-        ✓ Written: C:\my-project\src\main.py
-  ✓ 1 file(s) written
+  Fixed the empty-input crash and returned the complete updated file.
 
   my-project ❯ exit
-  ◆ cleaning up session conversation...
-  ✓ session cleaned (invisible in browser)
+  ◆ cleaning up session...
+  ✓ session cleaned
 ```
 
 ---
@@ -297,7 +282,9 @@ Type `/help` at any time to see all commands.
 | `/models` | List all available models with current selection |
 | `/thinking [on\|off\|low\|medium\|high\|max]` | Show/change thinking mode and effort |
 | `/effort <low\|medium\|high\|max>` | Set thinking effort for this session |
-| `/auto [on\|off]` | Manual (confirm writes/commands) or auto mode |
+| `/auto [on\|off]` | Manual (confirm writes) or auto mode |
+| `/project [on\|off]` | Whole-project mode (default) or legacy agentic mode |
+| `/settings [key val]` | Show or change settings |
 | `/stealth on\|off` | Toggle session cleanup on exit |
 | `/new` | Start a fresh conversation (clears context) |
 | `/cleanup` | Delete current session conversation immediately |
@@ -314,11 +301,11 @@ Type `/help` at any time to see all commands.
 | `/context` | Show what's currently staged |
 | `/context clear` | Clear all staged files |
 
-### Edit Mode
+### Project & Save
 
 | Command | Description |
 |---|---|
-| `/edit on\|off` | Toggle agentic file editing |
+| `/project on\|off` | Toggle whole-project mode (default on) |
 | `/save [dir]` | Extract code blocks from last response and write to disk |
 
 ---
@@ -336,6 +323,55 @@ Type `/help` at any time to see all commands.
 | `opus-3` | claude-3-opus-20240229 | PRO |
 
 > PRO models require a Claude Pro/Max subscription on your account.
+
+---
+
+## 📦 Project Mode (default)
+
+Project mode is the intended workflow: talk to Claude about your project, send
+the whole project folder, and write the updated files Claude returns back into
+that folder. Claude does not get tools, shell access, or access to the rest of
+your machine.
+
+```bash
+cd ~/code/my-project
+python /path/to/Claudex/claude_ai_client.py
+```
+
+### How it works
+
+1. Claudex snapshots the current working directory with `read_folder()`.
+   Ignored directories (`node_modules/`, `.git/`, `venv/`, `dist/`, `build/`, …),
+   binary files, and symlinks that point outside the project are skipped.
+2. The snapshot, a short edit-focused prompt, and your request are sent to
+   Claude. Legacy tool XML, shell instructions, and machine-wide context are
+   not included.
+3. Claude returns **only changed files**, using full-file blocks:
+
+   ```text
+   <file path="src/main.py">
+   complete updated file contents
+   </file>
+   ```
+
+4. Claudex writes those files back into the project. In manual mode (default)
+   it asks `Write <path>? [y/N]` for each file; with `/auto on` (or
+   `auto_mode: true`) it writes without asking.
+
+### Project boundaries and limits
+
+- Writes only accept relative paths inside the project directory. `../`
+  traversals, absolute paths, and symlink escapes are refused.
+- Only the files Claude returns are written; unchanged files are left alone.
+- If Claude does not use `<file>` blocks, Claudex falls back to filename-hinted
+  markdown code blocks, still restricted to the project directory and still
+  confirmed per file in manual mode.
+- Each project prompt uses a fresh claude.ai conversation, and stealth cleanup
+  deletes it afterward.
+- Limits: up to 600 KB per file and about 600 KB (~150k tokens) of context per
+  prompt; up to 60 text files per folder snapshot.
+- `/project off` switches back to the legacy agentic mode; `/project on`
+  restores project mode.
 
 ---
 
@@ -367,58 +403,42 @@ my-project ❯ /folder tests/
 my-project [9 staged] ❯ why are these tests failing?
 ```
 
+In project mode, files already inside the project snapshot are not sent twice;
+only explicitly staged files outside the project are appended as extra context.
+
 ### Supported file types
 
 CLAUDEX reads any plain-text file: `.py`, `.js`, `.ts`, `.go`, `.rs`, `.java`, `.cs`, `.html`, `.css`, `.json`, `.yaml`, `.toml`, `.md`, `.sql`, `.sh`, `.ps1`, and more.
 
-Automatically skipped: `node_modules/`, `__pycache__/`, `.git/`, `venv/`, `dist/`, `build/`, files over 200 KB, and binary files.
+Automatically skipped: `node_modules/`, `__pycache__/`, `.git/`, `venv/`, `dist/`, `build/`, files over 600 KB, and binary files.
 
 ---
 
-## ✏️ Edit Mode
+## 🧓 Legacy Agentic Mode (`/project off`)
 
-Enable edit mode to let Claude write changes back to your files.
+With `/project off`, Claudex uses the older agentic prompt and markdown
+code-block writer instead of whole-project snapshots.
 
 ```bash
-python claude_ai_client.py --edit
+python claude_ai_client.py
+my-project ❯ /project off
 ```
 
-Or toggle during a session:
+In this mode, Claude may return markdown code fences with filename hints. After
+the response, Claudex asks before writing each block unless auto mode is on:
 
 ```
-my-project ❯ /edit on
+  [1] overwrite: src/main.py  (87 lines, python)  [via: hint]
+      Write? [y/N] y
+      ✓ Updated: /home/user/code/my-project/src/main.py
 ```
 
-### How it works
-
-When edit mode is on, a system instruction is prepended to every prompt telling Claude to:
-- Always prefix code blocks with `=== FILE: path/to/file.ext ===`
-- Return **complete** file contents — never partial snippets
-- Use the relative path shown in the context
-
-After every response that contains code blocks, CLAUDEX asks:
-
-```
-◆ 2 code block(s) detected
-❯ write to disk? [y/N]
-```
-
-If you say `y`, it shows each file individually:
-
-```
-  [1] overwrite: src/main.py  (87 lines, python)  [detected via: header]
-      Write? [y/N/rename] y
-      ✓ Written: src/main.py
-
-  [2] create: src/utils.py  (34 lines, python)  [detected via: header]
-      Write? [y/N/rename] rename
-      New path: src/helpers.py
-      ✓ Written: src/helpers.py
-```
+Auto mode in legacy mode can also offer shell commands from Claude's response.
+Project mode never executes shell commands.
 
 ### /save
 
-To write files from the last response without sending a new prompt:
+To write code blocks from the last response without sending a new prompt:
 
 ```
 my-project ❯ /save
@@ -444,24 +464,6 @@ python claude_ai_client.py --no-stealth
 
 ## 📦 Advanced Usage
 
-### Batch Mode
-
-Process multiple prompts from a file (one per line):
-
-```bash
-python claude_ai_client.py --batch prompts.txt
-```
-
-Results are saved to `batch_results.json`.
-
-### Custom Prompt Loading
-
-Load a full prompt from an external file:
-
-```bash
-python claude_ai_client.py --jailbreak prompt_file.txt
-```
-
 ### CLI Flags Reference
 
 ```bash
@@ -483,9 +485,6 @@ python claude_ai_client.py [options]
   --model NAME          Model alias or full name (default: sonnet)
   --file PATH           Attach a file to the prompt (repeatable)
   --folder PATH         Attach a folder to the prompt (repeatable)
-  --edit                Enable file-edit mode
-  --batch FILE          Send all prompts from a file
-  --jailbreak FILE      Load prompt from a file
   --no-stealth          Keep conversations in browser history
   --org-id ID           Pass org ID directly (no saved credentials)
   --cookie TEXT         Pass full Cookie header directly
@@ -510,7 +509,7 @@ Then from any project folder:
 
 ```bash
 cd my-project
-claudex --edit
+claudex
 ```
 
 ---
@@ -519,7 +518,7 @@ claudex --edit
 
 ```
 claudex/
-├── claude_ai_client.py    # Main client — auth, streaming, REPL, UI
+├── claude_ai_client.py    # Main client — auth, streaming, REPL, project mode
 ├── claudex_config.py      # Settings + multi-account cookie storage (outside repo)
 ├── claudex_core.py        # Shared runtime for CLI and gateway
 ├── claudex_gateway.py     # Anthropic-compatible local gateway
@@ -539,7 +538,6 @@ claudex/
 | `accounts.json` | `~/.local/share/claudex/` (Win: `%LOCALAPPDATA%\claudex\`) | Account cookies, session keys, org IDs | ✅ YES |
 | `chrome_profile/` | `~/.local/share/claudex/` (Win: `%LOCALAPPDATA%\claudex\`) | Chrome profile used by opt-in auto-fetch | ✅ YES |
 | `last_response.txt` | Project directory | Last AI response cache | No |
-| `batch_results.json` | Project directory | Batch mode output | No |
 
 ---
 
@@ -560,7 +558,9 @@ claude_ai_client.py
 ├── SSE Stream Parser     — Real-time content_block_delta extraction
 ├── Rate Limit Handler    — Auto-fallback to Haiku + retry
 ├── Session Cleanup       — Test conversation deletion on exit
-└── REPL                  — All interactive commands + file context integration
+└── REPL                  — All interactive commands + project mode
+    ├── run_project()     — Snapshot project, send prompt, write changed files back
+    └── _write_project_changes() — Parse <file path="..."> blocks and write them
 
 local_context.py
 ├── read_file()           — Read a single file from disk
@@ -591,9 +591,10 @@ local_context.py
 
 ### File Write Safety
 
-- Nothing is written to disk without explicit `y` confirmation per file
-- Each write shows the target path, line count, and how the filename was detected
-- `rename` option lets you change the destination before writing
+- Manual mode (default) asks `Write <path>? [y/N]` for every file before writing
+- Project mode only writes relative paths inside the project directory; `../`, absolute paths, and symlink escapes are refused
+- Project mode never executes shell commands or tool calls from Claude's response
+- Each write shows the target path and line count
 
 ---
 

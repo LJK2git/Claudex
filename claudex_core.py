@@ -8,7 +8,7 @@ import threading
 import uuid
 
 import claude_ai_client as client
-from claudex_config import load_settings
+from claudex_config import EFFORT_LEVELS, load_settings
 
 
 class ClaudexRuntime:
@@ -106,8 +106,17 @@ class ClaudexRuntime:
 
             event_queue.put({"type": "status", "message": "Claudex is thinking"})
 
+            settings = load_settings()
+            enable_reasoning = bool(settings.get("reasoning", True))
+            effort = str(settings.get("reasoning_effort") or "high").lower()
+            if effort not in EFFORT_LEVELS:
+                effort = "high"
+
             def on_text(text: str) -> None:
                 event_queue.put({"type": "text", "text": text})
+
+            def on_thinking(text: str) -> None:
+                event_queue.put({"type": "thinking", "thinking": text})
 
             response, error = client._stream(
                 self.credentials,
@@ -117,7 +126,10 @@ class ClaudexRuntime:
                 silent=True,
                 attachments=attachments,
                 files=api_files,
+                enable_reasoning=enable_reasoning,
+                effort=effort,
                 on_text=on_text,
+                on_thinking=on_thinking,
             )
             if error:
                 event_queue.put({"type": "error", "message": error})

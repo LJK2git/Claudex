@@ -23,6 +23,7 @@ SLASH_COMMANDS = [
     ("thinking",    "Show / change thinking mode"),
     ("effort",      "Set thinking effort"),
     ("auto",        "Toggle manual/auto approvals"),
+    ("project",     "Toggle whole-project mode"),
     ("init",        "Create CLAUDE.md for this project"),
     ("memory",      "Show project CLAUDE.md"),
     ("context",     "Show staged files / image chips"),

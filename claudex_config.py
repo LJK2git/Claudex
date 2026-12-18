@@ -22,6 +22,7 @@ DEFAULT_SETTINGS = {
     "default_model": "sonnet",
     "stealth": True,
     "auto_mode": False,
+    "project_mode": True,
     "reasoning": True,
     "reasoning_effort": "high",
 }
@@ -34,6 +35,7 @@ SETTING_DESCRIPTIONS = {
     "default_model": "model alias/name used when --model is not passed",
     "stealth": "delete test conversation from history on exit",
     "auto_mode": "manual (false) asks before writes/commands; auto (true) runs them without asking",
+    "project_mode": "send whole project folder and write only the changed files Claude returns",
     "reasoning": "enable extended thinking (thinking_mode auto) by default",
     "reasoning_effort": "thinking effort: low | medium | high | max",
 }

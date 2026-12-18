@@ -172,6 +172,25 @@ replacement
 - Be concise. Match the user's language.
 """
 
+PROJECT_SYSTEM_PROMPT = """\
+You are a coding assistant editing the project snapshot included below.
+The snapshot is your only view of the filesystem: do not call tools, run shell commands, or ask to inspect other paths on the machine.
+
+Read the user's request and update the project files.
+Return ONLY the files you created or changed. For each file use exactly:
+
+<file path="relative/path/to/file.ext">
+complete updated file contents
+</file>
+
+Rules:
+- Include the full updated file, not a diff or snippet.
+- Use paths relative to the project root.
+- Do not include unchanged files.
+- Do not wrap files in markdown fences or return explanations unless the user asks a question.
+- If the request does not need file changes, answer briefly with no <file> blocks.
+"""
+
 # ═══════════════════════════════════════════════════════════
 #  UI / COLOR LAYER
 # ═══════════════════════════════════════════════════════════
@@ -218,9 +237,10 @@ def _print_banner():
     print()
 
 def _status_bar(model, work_dir, mode="manual", reasoning=False, account=None,
-                effort="high"):
+                effort="high", project_mode=True):
     cwd_short = os.path.basename(work_dir) or work_dir
     mode_label = green("auto") if mode == "auto" else yellow("manual")
+    project_label = green("project") if project_mode else grey("agentic")
     reason_label = (
         green(f"thinking {effort}") if reasoning else grey("thinking off")
     )
@@ -229,6 +249,7 @@ def _status_bar(model, work_dir, mode="manual", reasoning=False, account=None,
         parts += [cyan(account), grey("·")]
     parts += [
         cyan(cwd_short), grey("·"), grey(model), grey("·"),
+        project_label, grey("·"),
         mode_label, grey("·"), reason_label,
     ]
     print("  " + " ".join(parts))
@@ -311,6 +332,7 @@ def _print_help():
         row("/reasoning <on|off>", "alias for /thinking on|off"),
         row("/effort <low|medium|high|max>", "set thinking effort"),
         row("/auto [on|off]",   "manual/auto approvals (default manual)"),
+        row("/project [on|off]", "whole-project mode (project/agentic)"),
         row("/account [name]", "show / switch saved account"),
         row("/accounts", "list saved cookie accounts"),
         row("/settings [key val]", "show or change settings"),
@@ -1000,7 +1022,7 @@ class _ToolHider:
 
 def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
             attachments=None, files=None, enable_reasoning=False, on_text=None,
-            effort="high"):
+            on_thinking=None, effort="high"):
     """
     Send a prompt and stream the response.
     Returns (full_text, error_string).
@@ -1043,6 +1065,29 @@ def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
         sys.stdout.write(txt)
         sys.stdout.flush()
 
+    def emit_thinking(txt):
+        if txt and on_thinking:
+            on_thinking(txt)
+
+    def process_delta(delta):
+        kind = delta.get("type")
+        if kind == "text_delta":
+            txt = delta.get("text", "")
+            if txt:
+                parts.append(txt)
+                emit(hider.feed(txt))
+        elif kind == "thinking_delta":
+            emit_thinking(delta.get("thinking", ""))
+        elif kind == "thinking_summary_delta":
+            summary = delta.get("summary", {})
+            if isinstance(summary, dict):
+                txt = summary.get("summary", "")
+            else:
+                txt = summary or ""
+            txt = str(txt).strip()
+            if txt:
+                emit_thinking(txt + "\n")
+
     def on_chunk(chunk: bytes):
         nonlocal buffer
         text    = chunk.decode("utf-8", errors="replace")
@@ -1058,11 +1103,7 @@ def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
             except json.JSONDecodeError: continue
             t = obj.get("type", "")
             if t == "content_block_delta":
-                delta = obj.get("delta", {})
-                if delta.get("type") == "text_delta":
-                    txt = delta.get("text", "")
-                    parts.append(txt)
-                    emit(hider.feed(txt))
+                process_delta(obj.get("delta", {}))
             elif t == "error":
                 err = obj.get("error", {})
                 stream_error[0] = err.get("message") or str(err) or str(obj)
@@ -1088,10 +1129,7 @@ def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
             try: obj = json.loads(data)
             except: continue
             if obj.get("type") == "content_block_delta":
-                txt = obj.get("delta", {}).get("text", "")
-                if txt:
-                    parts.append(txt)
-                    emit(hider.feed(txt))
+                process_delta(obj.get("delta", {}))
 
     emit(hider.flush())
 
@@ -1391,6 +1429,154 @@ def run_agent(creds, user_message, model, session_state, work_dir,
         _ok(f"{len(shelled)} shell command(s) executed")
 
 
+# ═══════════════════════════════════════════════════════════
+#  PROJECT MODE — whole folder in, changed files written back
+# ═══════════════════════════════════════════════════════════
+
+_PROJECT_FILE_RE = re.compile(
+    r'<file\s+path=["\']([^"\']+)["\']\s*>\r?\n?(.*?)</file>',
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _path_within(root: str, path: str) -> bool:
+    """Return True when path resolves inside root (following symlinks)."""
+    root_real = os.path.realpath(root)
+    try:
+        target_real = os.path.realpath(path)
+        return os.path.commonpath([root_real, target_real]) == root_real
+    except (ValueError, OSError):
+        return False
+
+
+def _safe_project_path(work_dir: str, relpath: str) -> str | None:
+    """Resolve a path and refuse anything outside the project directory."""
+    relpath = (relpath or "").strip().replace("\\", "/")
+    if not relpath or os.path.isabs(relpath):
+        return None
+    root = os.path.realpath(work_dir)
+    dest = os.path.realpath(os.path.join(root, relpath))
+    return dest if _path_within(root, dest) else None
+
+
+def _outside_project_files(staged_files: list, work_dir: str) -> list:
+    """Keep only explicitly staged files that are outside the project folder."""
+    extras = []
+    for entry in staged_files or []:
+        path = entry.get("path") or ""
+        if not path or not _path_within(work_dir, path):
+            extras.append(entry)
+    return extras
+
+
+def _write_project_changes(response: str, work_dir: str,
+                           confirm: bool = False) -> list:
+    """Write <file path="..."> blocks from a project-mode response."""
+    matches = list(_PROJECT_FILE_RE.finditer(response))
+    if not matches:
+        # Fall back to markdown code fences with a filename hint
+        return _auto_write_blocks(response, work_dir, confirm=confirm,
+                                  restrict_to=work_dir)
+
+    written = []
+    for m in matches:
+        relpath = m.group(1).strip()
+        content = m.group(2)
+        dest = _safe_project_path(work_dir, relpath)
+        if not dest:
+            _err(f"Refusing path outside project: {relpath}")
+            continue
+        action = "overwrite" if os.path.exists(dest) else "create"
+        lines = content.count("\n") + 1
+        _tool_line("write_file", f"{action}: {relpath}  ({lines} lines)")
+        if confirm:
+            ans = input(
+                f"  {orange('❯')} Write {cyan(relpath)}? {grey('[y/N]')} "
+            ).strip().lower()
+            if ans not in ("y", "yes"):
+                _info("Write skipped.")
+                continue
+        result = write_file(dest, content, base_dir="/")
+        if result["ok"]:
+            _ok(f"{'Updated' if not result['created'] else 'Created'}: {dest}")
+            written.append(dest)
+        else:
+            _err(f"Failed to write {relpath}: {result['error']}")
+    return written
+
+
+def run_project(creds, user_message, model, session_state, work_dir,
+                auto_mode=False, enable_reasoning=False, effort="high",
+                image_paths=None):
+    """Single-round project edit: send folder, write returned files."""
+    _action("◆", f"loading project {cyan(os.path.basename(work_dir) or work_dir)}...")
+    project_files = read_folder(".", base_dir=work_dir)
+    outside = [
+        f for f in project_files
+        if f.get("path") and not _path_within(work_dir, f["path"])
+    ]
+    if outside:
+        _warn(f"skipped {len(outside)} path(s) pointing outside project: "
+              f"{outside[0].get('relpath') or outside[0].get('path')}")
+        project_files = [
+            f for f in project_files
+            if not f.get("path") or _path_within(work_dir, f["path"])
+        ]
+    ok_files = [f for f in project_files if f.get("ok") and not f.get("error")]
+    errors = [
+        f for f in project_files
+        if f.get("error") and f.get("error") != "truncated"
+    ]
+    if ok_files:
+        context_block = build_context_block(ok_files)
+        _info(f"loaded {len(ok_files)} file(s) as context")
+    else:
+        context_block = "(The project directory is empty or contains no text files.)"
+        _info("no text files found in project directory")
+    if errors:
+        _warn(f"{len(errors)} file(s) skipped: {errors[0]['relpath']}: {errors[0]['error']}")
+
+    full_prompt = (
+        f"{PROJECT_SYSTEM_PROMPT}\n\n{context_block}\n\n"
+        f"User request: {user_message}"
+    )
+
+    attachments, files_for_api = [], []
+    if image_paths:
+        attachments, files_for_api, img_errors = _upload_images(creds, image_paths)
+        for e in img_errors:
+            _err(e)
+
+    spinner = Spinner("claudex is editing the project")
+    spinner.start()
+    try:
+        response, err = _stream(
+            creds, full_prompt, model, session_state, silent=True,
+            spinner=spinner, enable_reasoning=enable_reasoning, effort=effort,
+            attachments=attachments, files=files_for_api,
+        )
+    finally:
+        spinner.stop()
+
+    if err:
+        _err(err)
+        return
+    if not response:
+        return
+
+    matched_tags = bool(_PROJECT_FILE_RE.search(response))
+    written = _write_project_changes(response, work_dir, confirm=not auto_mode)
+    if matched_tags:
+        prose = _PROJECT_FILE_RE.sub("", response).strip()
+    elif not written:
+        prose = response.strip()
+    else:
+        prose = ""
+    if prose:
+        print()
+        print(grey("  " + prose.replace("\n", "\n  ")))
+
+
 # ── Intent classifier ─────────────────────────────────────
 # Keywords that signal the user wants file/code work
 _CODE_INTENT_RE = re.compile(
@@ -1468,7 +1654,8 @@ def _detect_filename(lines_before: list, lang: str, index: int) -> tuple:
     return f"snippet_{index}.{ext}", "auto"
 
 
-def _auto_write_blocks(response: str, work_dir: str, confirm: bool = False) -> list:
+def _auto_write_blocks(response: str, work_dir: str, confirm: bool = False,
+                       restrict_to: str | None = None) -> list:
     """
     Parse all non-shell code blocks from Claude's response,
     detect their target filenames, and write them to disk
@@ -1515,6 +1702,9 @@ def _auto_write_blocks(response: str, work_dir: str, confirm: bool = False) -> l
 
         # Resolve against work_dir
         dest = os.path.normpath(os.path.join(work_dir, filename))
+        if restrict_to and not _path_within(restrict_to, dest):
+            _err(f"Refusing path outside project: {filename}")
+            continue
 
         action = "overwrite" if os.path.exists(dest) else "create"
         lines  = content.count("\n") + 1
@@ -1828,6 +2018,7 @@ def main():
     model    = resolve_model(args.model or settings.get("default_model") or "sonnet")
     stealth  = bool(settings.get("stealth", True)) and not args.no_stealth
     auto_mode = bool(settings.get("auto_mode", False)) or args.auto
+    project_mode = bool(settings.get("project_mode", True))
     enable_reasoning = bool(settings.get("reasoning", True)) or args.reasoning
     effort = str(args.effort or settings.get("reasoning_effort") or "high").lower()
     if effort not in EFFORT_LEVELS:
@@ -1846,7 +2037,7 @@ def main():
     def _show_status():
         _status_bar(model, work_dir, mode="auto" if auto_mode else "manual",
                     reasoning=enable_reasoning, account=creds.account,
-                    effort=effort)
+                    effort=effort, project_mode=project_mode)
 
     _show_status()
     _info(f"account {creds.account or '?'}  ({accounts_path()})")
@@ -1859,11 +2050,21 @@ def main():
     if args.prompt:
         prompt = args.prompt
         if staged_files:
-            prompt = f"{build_context_block(staged_files)}\n\nUser request: {prompt}"
+            if project_mode:
+                extras = _outside_project_files(staged_files, work_dir)
+                if extras:
+                    prompt = f"{build_context_block(extras)}\n\nUser request: {prompt}"
+            else:
+                prompt = f"{build_context_block(staged_files)}\n\nUser request: {prompt}"
         try:
-            run_agent(creds, prompt, model, session, work_dir,
-                      auto_mode=auto_mode, enable_reasoning=enable_reasoning,
-                      effort=effort)
+            if project_mode:
+                run_project(creds, prompt, model, session, work_dir,
+                            auto_mode=auto_mode, enable_reasoning=enable_reasoning,
+                            effort=effort)
+            else:
+                run_agent(creds, prompt, model, session, work_dir,
+                          auto_mode=auto_mode, enable_reasoning=enable_reasoning,
+                          effort=effort)
         finally:
             _cleanup()
         return
@@ -1958,6 +2159,21 @@ def main():
                     else:
                         _err("usage: /auto [on|off]")
 
+                elif cmd == "/project":
+                    low = arg.lower()
+                    if not arg:
+                        _info(f"mode: {'project' if project_mode else 'agentic'}")
+                    elif low in ("on", "true", "yes", "1", "project"):
+                        project_mode = True
+                        _ok("mode → project (send whole folder, write returned files)")
+                        _show_status()
+                    elif low in ("off", "false", "no", "0", "agentic"):
+                        project_mode = False
+                        _ok("mode → agentic (legacy tool prompt)")
+                        _show_status()
+                    else:
+                        _err("usage: /project [on|off]")
+
                 elif cmd == "/accounts":
                     creds.list_accounts()
 
@@ -2033,6 +2249,7 @@ def main():
                                 _ok(f"{key} = {shown}")
                                 if key == "stealth": stealth = bool(value)
                                 elif key == "auto_mode": auto_mode = bool(value)
+                                elif key == "project_mode": project_mode = bool(value)
                                 elif key == "reasoning": enable_reasoning = bool(value)
                                 elif key == "reasoning_effort": effort = str(value).lower()
                                 elif key in ("default_account", "default_model"):
@@ -2153,8 +2370,14 @@ def main():
             clean_inp, mention_ctx, mention_images = parse_at_mentions(inp, base_dir=work_dir)
             staged_ctx = ""
             if staged_files:
-                staged_ctx = build_context_block(staged_files)
-                _action("◆", f"attaching {len(staged_files)} staged file(s)")
+                if project_mode:
+                    extras = _outside_project_files(staged_files, work_dir)
+                    if extras:
+                        staged_ctx = build_context_block(extras)
+                        _action("◆", f"attaching {len(extras)} extra staged file(s)")
+                else:
+                    staged_ctx = build_context_block(staged_files)
+                    _action("◆", f"attaching {len(staged_files)} staged file(s)")
                 staged_files.clear()
 
             extra_ctx = "\n".join(filter(None, [staged_ctx, mention_ctx]))
@@ -2171,9 +2394,21 @@ def main():
                 _action("◆", f"staged {len(staged_images)} image(s)")
                 staged_images.clear()
 
-            run_agent(creds, user_msg, model, session, work_dir,
-                      auto_mode=auto_mode, enable_reasoning=enable_reasoning,
-                      effort=effort, image_paths=image_paths)
+            if project_mode:
+                # Each project edit sends a fresh full snapshot and a fresh chat.
+                _cleanup()
+                session["conv_id"] = None; session["created"] = False
+                try:
+                    run_project(creds, user_msg, model, session, work_dir,
+                                auto_mode=auto_mode,
+                                enable_reasoning=enable_reasoning,
+                                effort=effort, image_paths=image_paths)
+                finally:
+                    _cleanup()
+            else:
+                run_agent(creds, user_msg, model, session, work_dir,
+                          auto_mode=auto_mode, enable_reasoning=enable_reasoning,
+                          effort=effort, image_paths=image_paths)
             print()
 
     finally:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -11,6 +10,7 @@ import time
 import urllib.request
 
 from claude_ai_client import CLAUDEX_BANNER, orange, grey
+from claudex_config import load_settings
 
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -41,12 +41,57 @@ def _run_legacy(args):
     return subprocess.call([sys.executable, os.path.join(ROOT, "claude_ai_client.py"), *args])
 
 
+def _find_claude_code() -> str | None:
+    """Find the real Claude Code binary, skipping e.g. unofficial chat CLIs."""
+    names = ["claude"]
+    if sys.platform == "win32":
+        names = ["claude.exe", "claude.cmd", "claude.bat"]
+
+    candidates = []
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        for name in names:
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                candidates.append(candidate)
+    for candidate in (
+        os.path.expanduser("~/.claude/local/claude"),
+        "/usr/local/bin/claude",
+        "/opt/homebrew/bin/claude",
+        "/run/current-system/sw/bin/claude",
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            candidates.append(candidate)
+
+    seen = set()
+    for candidate in candidates:
+        real = os.path.realpath(candidate)
+        if real in seen:
+            continue
+        seen.add(real)
+        try:
+            proc = subprocess.run(
+                [candidate, "--version"],
+                capture_output=True, text=True, timeout=5,
+            )
+        except Exception:
+            continue
+        output = (proc.stdout or "") + (proc.stderr or "")
+        if "Claude Code" in output:
+            return candidate
+    return None
+
+
 def main():
-    claude = shutil.which("claude")
+    claude = _find_claude_code()
     if not claude:
         return _run_legacy(sys.argv[1:])
 
     _print_banner()
+    settings = load_settings()
+    thinking = "on" if settings.get("reasoning", True) else "off"
+    effort = settings.get("reasoning_effort", "high")
     port = _free_port()
     gateway = subprocess.Popen([
         sys.executable,
@@ -64,7 +109,9 @@ def main():
             print("  Claudex Gateway failed to start; falling back to native CLI.")
             return _run_legacy(sys.argv[1:])
         print(f"  ✓ Claudex Gateway: http://127.0.0.1:{port}")
-        print("  ✓ Frontend: Claude Code")
+        print(f"  ✓ Frontend: Claude Code ({claude})")
+        print(f"  ✓ Thinking: {thinking}  (effort: {effort})")
+        print(f"  ✓ Reasoning summaries: shown in Claude Code as thinking")
         print()
         env = os.environ.copy()
         env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{port}"
