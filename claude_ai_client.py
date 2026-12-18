@@ -40,7 +40,7 @@ from cli_ui import (
     save_clipboard_image, HAS_PT,
 )
 from claudex_config import (
-    DEFAULT_SETTINGS, SETTING_DESCRIPTIONS,
+    DEFAULT_SETTINGS, SETTING_DESCRIPTIONS, EFFORT_LEVELS,
     accounts_path, settings_path, chrome_profile_dir,
     load_settings, save_settings, set_setting,
     load_accounts, save_accounts, resolve_account_name,
@@ -167,6 +167,7 @@ replacement
 - Prefer edit_file for existing files; write_file for new files or full rewrites.
 - After finishing the user's request, call task_complete.
 - If permission mode is "plan": do not write, delete, move, or run shell. Outline a plan and ask to switch modes.
+- In "manual" mode mutating tools need user confirmation; in "auto" mode they run automatically.
 - Images attached by the user are visible to you; refer to them as [Image #N].
 - Be concise. Match the user's language.
 """
@@ -216,16 +217,19 @@ def _print_banner():
     print(grey("  agentic file editing · local context · claude.ai"))
     print()
 
-def _status_bar(model, work_dir, mode="default", reasoning=False, account=None):
+def _status_bar(model, work_dir, mode="manual", reasoning=False, account=None,
+                effort="high"):
     cwd_short = os.path.basename(work_dir) or work_dir
-    label = MODE_LABELS.get(mode, mode)
-    reason_label = green("reasoning") if reasoning else grey("no-reasoning")
+    mode_label = green("auto") if mode == "auto" else yellow("manual")
+    reason_label = (
+        green(f"thinking {effort}") if reasoning else grey("thinking off")
+    )
     parts = [bold(orange("claudex")), grey("·")]
     if account:
         parts += [cyan(account), grey("·")]
     parts += [
         cyan(cwd_short), grey("·"), grey(model), grey("·"),
-        yellow(label), grey("·"), reason_label,
+        mode_label, grey("·"), reason_label,
     ]
     print("  " + " ".join(parts))
     print(grey("  " + "─" * 60))
@@ -303,7 +307,10 @@ def _print_help():
         row("/compact",        "summarize and shrink context"),
         row("/model <name>",   "switch model"),
         row("/models",         "list models"),
-        row("/reasoning <on|off>", "toggle extended thinking (default off)"),
+        row("/thinking [on|off|effort]", "show / change thinking mode"),
+        row("/reasoning <on|off>", "alias for /thinking on|off"),
+        row("/effort <low|medium|high|max>", "set thinking effort"),
+        row("/auto [on|off]",   "manual/auto approvals (default manual)"),
         row("/account [name]", "show / switch saved account"),
         row("/accounts", "list saved cookie accounts"),
         row("/settings [key val]", "show or change settings"),
@@ -866,15 +873,20 @@ def _create_conversation(creds, conv_id, model):
         return resp.status_code in (200, 201)
     except: return False
 
-def _build_payload(prompt, model, attachments=None, files=None, enable_reasoning=False):
+def _build_payload(prompt, model, attachments=None, files=None,
+                   enable_reasoning=False, effort="high"):
     p = copy.deepcopy(PAYLOAD_TEMPLATE)
     p["prompt"] = prompt
     p["model"]  = model
     p["turn_message_uuids"]["human_message_uuid"]    = str(uuid.uuid4())
     p["turn_message_uuids"]["assistant_message_uuid"] = str(uuid.uuid4())
-    # The completion endpoint rejects unknown top-level fields. Reasoning is
-    # kept in the client API for compatibility, but is not sent until the
-    # endpoint exposes a supported schema for it.
+    # claude.ai web completion fields: thinking_mode is "auto" or "off";
+    # effort is one of low | medium | high | max.
+    level = str(effort or "high").lower()
+    if level not in EFFORT_LEVELS:
+        level = "high"
+    p["effort"] = level
+    p["thinking_mode"] = "auto" if enable_reasoning else "off"
     if attachments:
         p["attachments"] = attachments
     if files:
@@ -987,7 +999,8 @@ class _ToolHider:
 
 
 def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
-            attachments=None, files=None, enable_reasoning=False, on_text=None):
+            attachments=None, files=None, enable_reasoning=False, on_text=None,
+            effort="high"):
     """
     Send a prompt and stream the response.
     Returns (full_text, error_string).
@@ -1008,7 +1021,7 @@ def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
         session_state["created"] = True
     conv_id  = session_state["conv_id"]
     payload  = _build_payload(prompt, model, attachments=attachments, files=files,
-                             enable_reasoning=enable_reasoning)
+                             enable_reasoning=enable_reasoning, effort=effort)
     endpoint = (f"{URL_BASE}/api/organizations/{creds.org_id}"
                 f"/chat_conversations/{conv_id}/completion")
     headers  = _make_headers(creds)
@@ -1151,7 +1164,8 @@ def _strip_tools(text: str) -> str:
 #  TOOL EXECUTOR
 # ═══════════════════════════════════════════════════════════
 
-def _execute_tool(call: dict, work_dir: str, stealth: bool) -> str:
+def _execute_tool(call: dict, work_dir: str, stealth: bool,
+                  auto_mode: bool = False) -> str:
     """
     Execute a single tool call. Returns a result string to feed back to Claude.
     Destructive tools (shell, delete_file) ask user for confirmation first.
@@ -1191,6 +1205,13 @@ def _execute_tool(call: dict, work_dir: str, stealth: bool) -> str:
         lines   = content.count("\n") + 1
         action  = "overwrite" if os.path.exists(os.path.join(work_dir, path)) else "create"
         _tool_line("write_file", f"{action}: {path}  ({lines} lines)")
+        if not auto_mode:
+            ans = input(
+                f"  {orange('❯')} Confirm write ({action})? {grey('[y/N]')} "
+            ).strip().lower()
+            if ans not in ("y", "yes"):
+                _info("Write skipped.")
+                return "<tool_result:write_file>\nSkipped (user declined).\n</tool_result:write_file>"
         result  = write_file(path, content, base_dir=work_dir)
         if result["ok"]:
             verb = "Created" if result["created"] else "Updated"
@@ -1215,10 +1236,11 @@ def _execute_tool(call: dict, work_dir: str, stealth: bool) -> str:
         path = params.get("path", "")
         _tool_line("delete_file", path, yellow)
         _warn(f"Claude wants to DELETE: {path}")
-        ans = input(f"  {orange('❯')} Confirm delete? {grey('[y/N]')} ").strip().lower()
-        if ans != "y":
-            _info("Delete skipped.")
-            return f"<tool_result:delete_file>\nSkipped (user declined).\n</tool_result:delete_file>"
+        if not auto_mode:
+            ans = input(f"  {orange('❯')} Confirm delete? {grey('[y/N]')} ").strip().lower()
+            if ans not in ("y", "yes"):
+                _info("Delete skipped.")
+                return f"<tool_result:delete_file>\nSkipped (user declined).\n</tool_result:delete_file>"
         result = delete_file(path, base_dir=work_dir)
         if result["ok"]:
             _ok(f"Deleted: {result['path']}")
@@ -1232,6 +1254,13 @@ def _execute_tool(call: dict, work_dir: str, stealth: bool) -> str:
         src = params.get("src", "")
         dst = params.get("dst", "")
         _tool_line("move_file", f"{src} → {dst}")
+        if not auto_mode:
+            ans = input(
+                f"  {orange('❯')} Confirm move? {grey('[y/N]')} "
+            ).strip().lower()
+            if ans not in ("y", "yes"):
+                _info("Move skipped.")
+                return "<tool_result:move_file>\nSkipped (user declined).\n</tool_result:move_file>"
         result = move_file(src, dst, base_dir=work_dir)
         if result["ok"]:
             _ok(f"Moved: {src} → {dst}")
@@ -1245,10 +1274,11 @@ def _execute_tool(call: dict, work_dir: str, stealth: bool) -> str:
         command = params.get("command", "")
         _tool_line("shell", command)
         _warn(f"Claude wants to run: {white(command)}")
-        ans = input(f"  {orange('❯')} Run command? {grey('[y/N]')} ").strip().lower()
-        if ans != "y":
-            _info("Command skipped.")
-            return f"<tool_result:shell>\nSkipped (user declined).\n</tool_result:shell>"
+        if not auto_mode:
+            ans = input(f"  {orange('❯')} Run command? {grey('[y/N]')} ").strip().lower()
+            if ans not in ("y", "yes"):
+                _info("Command skipped.")
+                return f"<tool_result:shell>\nSkipped (user declined).\n</tool_result:shell>"
         try:
             proc = subprocess.run(
                 command, shell=True, cwd=work_dir,
@@ -1290,16 +1320,18 @@ def _execute_tool(call: dict, work_dir: str, stealth: bool) -> str:
 # ═══════════════════════════════════════════════════════════
 
 def run_agent(creds, user_message, model, session_state, work_dir,
-              auto_write=True, enable_reasoning=False, image_paths=None):
+              auto_mode=False, enable_reasoning=False, image_paths=None,
+              effort="high"):
     """
     Agentic loop — client-driven approach:
     1. Read relevant files from disk and inject their contents into the prompt
     2. Stream Claude's response
     3. Parse code blocks + filename hints from the response
-    4. Write files automatically, run shell blocks with confirmation
+    4. In manual mode ask before each write; auto mode writes automatically
     5. Show a clean summary of what changed
     """
-    sys_prompt = SYSTEM_PROMPT.format(work_dir=work_dir, perm_mode="default")
+    perm_mode = "auto" if auto_mode else "manual"
+    sys_prompt = SYSTEM_PROMPT.format(work_dir=work_dir, perm_mode=perm_mode)
 
     # ── Auto-load project files into context ──────────────
     # Only load files if the message looks like it needs code/file work
@@ -1330,7 +1362,7 @@ def run_agent(creds, user_message, model, session_state, work_dir,
     _response_start()
 
     response, err = _stream(creds, full_prompt, model, session_state, spinner=spinner,
-                           enable_reasoning=enable_reasoning,
+                           enable_reasoning=enable_reasoning, effort=effort,
                            attachments=attachments, files=files_for_api)
 
     spinner.stop()
@@ -1344,8 +1376,8 @@ def run_agent(creds, user_message, model, session_state, work_dir,
     _response_end(len(response))
 
     # ── Extract and write code blocks ──────────────────────
-    written  = _auto_write_blocks(response, work_dir) if auto_write else []
-    shelled  = _auto_run_shells(response, work_dir)
+    written  = _auto_write_blocks(response, work_dir, confirm=not auto_mode)
+    shelled  = _auto_run_shells(response, work_dir, auto_mode=auto_mode)
 
     if written:
         print()
@@ -1436,11 +1468,11 @@ def _detect_filename(lines_before: list, lang: str, index: int) -> tuple:
     return f"snippet_{index}.{ext}", "auto"
 
 
-def _auto_write_blocks(response: str, work_dir: str) -> list:
+def _auto_write_blocks(response: str, work_dir: str, confirm: bool = False) -> list:
     """
     Parse all non-shell code blocks from Claude's response,
-    detect their target filenames, and write them to disk automatically.
-    Returns list of written absolute paths.
+    detect their target filenames, and write them to disk
+    (asking per file when confirm=True). Returns list of written absolute paths.
     """
     written      = []
     response_lines = response.split("\n")
@@ -1487,6 +1519,13 @@ def _auto_write_blocks(response: str, work_dir: str) -> list:
         action = "overwrite" if os.path.exists(dest) else "create"
         lines  = content.count("\n") + 1
         _tool_line("write_file", f"{action}: {filename}  ({lines} lines, {lang or '?'})  [via: {source}]")
+        if confirm:
+            ans = input(
+                f"  {orange('❯')} Write {cyan(filename)}? {grey('[y/N]')} "
+            ).strip().lower()
+            if ans not in ("y", "yes"):
+                _info("Write skipped.")
+                continue
 
         result = write_file(dest, content, base_dir="/")  # dest is already absolute
         if result["ok"]:
@@ -1547,10 +1586,10 @@ def _looks_like_prose(text: str) -> bool:
 _SHELL_FENCE_RE = re.compile(r'```(?:shell|sh|bash|powershell|cmd|batch)\n(.*?)```', re.DOTALL | re.IGNORECASE)
 
 
-def _auto_run_shells(response: str, work_dir: str) -> list:
+def _auto_run_shells(response: str, work_dir: str, auto_mode: bool = False) -> list:
     """
-    Find shell code blocks in the response and offer to run each one.
-    Returns list of commands that were executed.
+    Find shell code blocks in the response and run each one (asking first
+    unless auto_mode is on). Returns list of commands that were executed.
     """
     executed = []
     for m in _SHELL_FENCE_RE.finditer(response):
@@ -1560,10 +1599,11 @@ def _auto_run_shells(response: str, work_dir: str) -> list:
         print()
         _tool_line("shell", command)
         _warn(f"Claude suggests running: {white(command)}")
-        ans = input(f"  {orange('❯')} Run? {grey('[y/N]')} ").strip().lower()
-        if ans != "y":
-            _info("Skipped.")
-            continue
+        if not auto_mode:
+            ans = input(f"  {orange('❯')} Run? {grey('[y/N]')} ").strip().lower()
+            if ans not in ("y", "yes"):
+                _info("Skipped.")
+                continue
         try:
             proc = subprocess.run(
                 command, shell=True, cwd=work_dir,
@@ -1649,7 +1689,8 @@ def _load_requested_context(file_paths, folder_paths, work_dir):
             staged.append(entry)
     for path in folder_paths or []:
         entries = read_folder(os.path.expanduser(path), base_dir=work_dir)
-        staged.extend(entries)
+        ok_entries = [entry for entry in entries if not entry.get("error")]
+        staged.extend(ok_entries)
         errors = [entry for entry in entries if entry.get("error")]
         if errors:
             _warn(f"Could not fully stage {path}: {errors[0]['error']}")
@@ -1681,7 +1722,10 @@ def main():
     ap.add_argument("--set",           action="append", metavar="KEY=VALUE",
                     help="change a setting, e.g. --set auto_fetch_browser=false")
     ap.add_argument("--no-stealth",    action="store_true")
-    ap.add_argument("--no-auto-write", action="store_true")
+    ap.add_argument("--auto",          action="store_true",
+                    help="one-off: auto mode (no write/command confirmations)")
+    ap.add_argument("--effort",        type=str, choices=EFFORT_LEVELS,
+                    help="thinking effort: low | medium | high | max")
     ap.add_argument("--reasoning",     action="store_true")
     ap.add_argument("--clear-session", action="store_true")
     ap.add_argument("--file",   type=str, action="append", metavar="PATH")
@@ -1783,8 +1827,11 @@ def main():
 
     model    = resolve_model(args.model or settings.get("default_model") or "sonnet")
     stealth  = bool(settings.get("stealth", True)) and not args.no_stealth
-    auto_write = bool(settings.get("auto_write", True)) and not args.no_auto_write
-    enable_reasoning = bool(settings.get("reasoning", False)) or args.reasoning
+    auto_mode = bool(settings.get("auto_mode", False)) or args.auto
+    enable_reasoning = bool(settings.get("reasoning", True)) or args.reasoning
+    effort = str(args.effort or settings.get("reasoning_effort") or "high").lower()
+    if effort not in EFFORT_LEVELS:
+        effort = "high"
     work_dir = os.getcwd()
     session  = {"conv_id": None, "created": False}
     staged_files = _load_requested_context(args.file, args.folder, work_dir)
@@ -1796,7 +1843,12 @@ def main():
             _ok("session cleaned")
             session["conv_id"] = None; session["created"] = False
 
-    _status_bar(model, work_dir, reasoning=enable_reasoning, account=creds.account)
+    def _show_status():
+        _status_bar(model, work_dir, mode="auto" if auto_mode else "manual",
+                    reasoning=enable_reasoning, account=creds.account,
+                    effort=effort)
+
+    _show_status()
     _info(f"account {creds.account or '?'}  ({accounts_path()})")
     _info(f"settings {settings_path()}")
     _info(f"http    {'curl_cffi' if HAS_CFFI else 'requests'}")
@@ -1810,7 +1862,8 @@ def main():
             prompt = f"{build_context_block(staged_files)}\n\nUser request: {prompt}"
         try:
             run_agent(creds, prompt, model, session, work_dir,
-                      auto_write=auto_write, enable_reasoning=enable_reasoning)
+                      auto_mode=auto_mode, enable_reasoning=enable_reasoning,
+                      effort=effort)
         finally:
             _cleanup()
         return
@@ -1853,25 +1906,57 @@ def main():
                             session["conv_id"] = None; session["created"] = False
                             model = new
                             _ok(f"model → {model}")
-                            _status_bar(model, work_dir, reasoning=enable_reasoning,
-                                        account=creds.account)
+                            _show_status()
                         else:
                              _info(f"already on {model}")
 
-                elif cmd == "/reasoning":
-                    if not arg:
-                        _info(f"reasoning: {enable_reasoning}")
-                    else:
-                        if arg.lower() in ("on", "true", "yes", "1"):
-                            enable_reasoning = True
-                            _ok("reasoning → on")
-                        elif arg.lower() in ("off", "false", "no", "0"):
-                            enable_reasoning = False
-                            _ok("reasoning → off")
+                elif cmd in ("/thinking", "/reasoning", "/effort"):
+                    low = arg.lower()
+                    if cmd == "/effort":
+                        if not arg:
+                            _info(f"thinking: {'on' if enable_reasoning else 'off'}  effort: {effort}")
+                        elif low in EFFORT_LEVELS:
+                            effort = low
+                            _ok(f"effort → {effort}")
+                            _show_status()
                         else:
-                            _err("usage: /reasoning <on|off>")
-                        _status_bar(model, work_dir, reasoning=enable_reasoning,
-                                    account=creds.account)
+                            _err(f"usage: /effort <{'|'.join(EFFORT_LEVELS)}>")
+                    elif not arg:
+                        _info(f"thinking: {'on' if enable_reasoning else 'off'}  effort: {effort}")
+                    elif low in ("on", "true", "yes", "1"):
+                        enable_reasoning = True
+                        _ok("thinking → on")
+                        _show_status()
+                    elif low in ("off", "false", "no", "0"):
+                        enable_reasoning = False
+                        _ok("thinking → off")
+                        _show_status()
+                    elif low in EFFORT_LEVELS:
+                        effort = low
+                        enable_reasoning = True
+                        _ok(f"thinking → on  (effort {effort})")
+                        _show_status()
+                    else:
+                        _err("usage: /thinking [on|off|low|medium|high|max]")
+
+                elif cmd == "/auto" or cmd == "/manual":
+                    low = arg.lower()
+                    if cmd == "/manual":
+                        auto_mode = False
+                        _ok("mode → manual (confirm writes/commands)")
+                        _show_status()
+                    elif not arg:
+                        _info(f"mode: {'auto' if auto_mode else 'manual'}")
+                    elif low in ("on", "true", "yes", "1", "auto"):
+                        auto_mode = True
+                        _ok("mode → auto (writes/commands run without asking)")
+                        _show_status()
+                    elif low in ("off", "false", "no", "0", "manual"):
+                        auto_mode = False
+                        _ok("mode → manual (confirm writes/commands)")
+                        _show_status()
+                    else:
+                        _err("usage: /auto [on|off]")
 
                 elif cmd == "/accounts":
                     creds.list_accounts()
@@ -1896,9 +1981,7 @@ def main():
                                 session["conv_id"] = None; session["created"] = False
                                 if creds.account:
                                     creds.ensure_org_id()
-                                    _status_bar(model, work_dir,
-                                                reasoning=enable_reasoning,
-                                                account=creds.account)
+                                    _show_status()
                                 else:
                                     _warn("no active account — import cookies or use /account <name>")
                     else:
@@ -1908,8 +1991,7 @@ def main():
                                 _warn("Could not resolve org_id for this account")
                             session["conv_id"] = None; session["created"] = False
                             _ok(f"account → {creds.account}")
-                            _status_bar(model, work_dir, reasoning=enable_reasoning,
-                                        account=creds.account)
+                            _show_status()
                         else:
                             _info(f"still using: {creds.account or '(none)'}")
 
@@ -1923,9 +2005,7 @@ def main():
                             if creds.load():
                                 creds.ensure_org_id()
                                 session["conv_id"] = None; session["created"] = False
-                                _status_bar(model, work_dir,
-                                            reasoning=enable_reasoning,
-                                            account=creds.account)
+                                _show_status()
                             else:
                                 _warn(creds.load_error or "imported, but no account selected")
 
@@ -1952,14 +2032,12 @@ def main():
                                 shown = json.dumps(value) if not isinstance(value, str) else value
                                 _ok(f"{key} = {shown}")
                                 if key == "stealth": stealth = bool(value)
-                                elif key == "auto_write": auto_write = bool(value)
-                                elif key == "reasoning":
-                                    enable_reasoning = bool(value)
-                                    _status_bar(model, work_dir,
-                                                reasoning=enable_reasoning,
-                                                account=creds.account)
+                                elif key == "auto_mode": auto_mode = bool(value)
+                                elif key == "reasoning": enable_reasoning = bool(value)
+                                elif key == "reasoning_effort": effort = str(value).lower()
                                 elif key in ("default_account", "default_model"):
                                     _info("applies next time claudex starts")
+                                _show_status()
 
                 elif cmd == "/cd":
                     if not arg:
@@ -1974,8 +2052,7 @@ def main():
                             work_dir = target
                             os.chdir(work_dir)
                             _ok(f"workdir → {cyan(work_dir)}")
-                            _status_bar(model, work_dir, reasoning=enable_reasoning,
-                                        account=creds.account)
+                            _show_status()
 
                 elif cmd == "/ls":
                     target = os.path.expanduser(arg) if arg else work_dir
@@ -2018,8 +2095,14 @@ def main():
                     else:
                         entries = read_folder(os.path.expanduser(arg), base_dir=work_dir)
                         ok = [e for e in entries if not e.get("error")]
-                        staged_files.extend(entries)
-                        _action("◆", f"staged {len(ok)} file(s) from {cyan(arg)}")
+                        errors = [e for e in entries if e.get("error")]
+                        if ok:
+                            staged_files.extend(ok)
+                            _action("◆", f"staged {len(ok)} file(s) from {cyan(arg)}")
+                        else:
+                            _err(errors[0]["error"] if errors else f"no files found in {arg}")
+                        if ok and errors:
+                            _warn(f"some files could not be loaded: {errors[0]['error']}")
 
                 elif cmd == "/context":
                     if arg.lower() == "clear":
@@ -2045,7 +2128,7 @@ def main():
                             _ok(f"staged image: {cyan(os.path.basename(path))}")
 
                 elif cmd == "/save":
-                    save_dir = arg if arg else work_dir
+                    save_dir = os.path.expanduser(arg) if arg else work_dir
                     if not os.path.exists(last_response_path):
                         _err("no last response yet")
                     else:
@@ -2089,8 +2172,8 @@ def main():
                 staged_images.clear()
 
             run_agent(creds, user_msg, model, session, work_dir,
-                      auto_write=auto_write, enable_reasoning=enable_reasoning,
-                      image_paths=image_paths)
+                      auto_mode=auto_mode, enable_reasoning=enable_reasoning,
+                      effort=effort, image_paths=image_paths)
             print()
 
     finally:

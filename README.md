@@ -142,8 +142,9 @@ Cookie/account data lives at `~/.local/share/claudex/accounts.json`
 | `default_account` | `null` | account used when `--account` is not passed |
 | `default_model` | `"sonnet"` | model used when `--model` is not passed |
 | `stealth` | `true` | delete the test conversation from history on exit |
-| `auto_write` | `true` | write code blocks Claude returns to disk automatically |
-| `reasoning` | `false` | enable extended thinking by default |
+| `auto_mode` | `false` | **manual** by default: ask before writes/commands; `true` = auto |
+| `reasoning` | `true` | enable extended thinking (`thinking_mode: auto`) |
+| `reasoning_effort` | `"high"` | thinking effort: `low`, `medium`, `high`, `max` |
 
 ```bash
 python claude_ai_client.py --settings                       # show settings + paths
@@ -151,6 +152,9 @@ python claude_ai_client.py --set auto_fetch_browser=false   # change a setting
 ```
 
 Inside the CLI: `/settings [key value]`, `/accounts`, `/account NAME`, `/import-cookies FILE`.
+Toggle session modes with `/auto on|off`, `/thinking on|off`, `/effort low|medium|high|max`.
+The status bar shows `manual`/`auto` and `thinking off` or `thinking <effort>`.
+Paths in `/cd`, `/ls`, `/file`, `/folder`, `/image`, `/save` and `@mentions` accept `~/...` (e.g. `~/code/blindlift`).
 
 ### Step 1 — Add Cookies / Credentials (one-time)
 
@@ -291,6 +295,9 @@ Type `/help` at any time to see all commands.
 |---|---|
 | `/model <name>` | Switch model (e.g. `/model haiku`, `/model opus`) |
 | `/models` | List all available models with current selection |
+| `/thinking [on\|off\|low\|medium\|high\|max]` | Show/change thinking mode and effort |
+| `/effort <low\|medium\|high\|max>` | Set thinking effort for this session |
+| `/auto [on\|off]` | Manual (confirm writes/commands) or auto mode |
 | `/stealth on\|off` | Toggle session cleanup on exit |
 | `/new` | Start a fresh conversation (clears context) |
 | `/cleanup` | Delete current session conversation immediately |
@@ -467,6 +474,9 @@ python claude_ai_client.py [options]
   --delete-account NAME Delete a saved account
   --settings            Show settings and file locations
   --set KEY=VALUE       Change a setting (e.g. auto_fetch_browser=false)
+  --auto                One-off auto mode (skip write/command confirmations)
+  --effort LEVEL        Thinking effort: low | medium | high | max
+  --reasoning           Enable extended thinking
   --manual              Manual credential input from DevTools
   --login               Open real Chrome to log in and save profile
   --prompt TEXT         Send a single prompt and exit

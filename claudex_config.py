@@ -21,17 +21,21 @@ DEFAULT_SETTINGS = {
     "default_account": None,
     "default_model": "sonnet",
     "stealth": True,
-    "auto_write": True,
-    "reasoning": False,
+    "auto_mode": False,
+    "reasoning": True,
+    "reasoning_effort": "high",
 }
+
+EFFORT_LEVELS = ("low", "medium", "high", "max")
 
 SETTING_DESCRIPTIONS = {
     "auto_fetch_browser": "launch Chrome + CDP to grab cookies when no session is saved",
     "default_account": "account name used when --account is not passed",
     "default_model": "model alias/name used when --model is not passed",
     "stealth": "delete test conversation from history on exit",
-    "auto_write": "write code blocks Claude returns to disk automatically",
-    "reasoning": "enable extended thinking by default",
+    "auto_mode": "manual (false) asks before writes/commands; auto (true) runs them without asking",
+    "reasoning": "enable extended thinking (thinking_mode auto) by default",
+    "reasoning_effort": "thinking effort: low | medium | high | max",
 }
 
 
@@ -139,6 +143,8 @@ def coerce_bool(value) -> bool:
 
 def normalize_settings(data) -> tuple[dict, list[str]]:
     result = dict(data) if isinstance(data, dict) else {}
+    # Old setting; auto_mode now controls both edits and code-block writes.
+    result.pop("auto_write", None)
     issues: list[str] = []
     for key, default in DEFAULT_SETTINGS.items():
         if key not in result:
@@ -160,6 +166,15 @@ def normalize_settings(data) -> tuple[dict, list[str]]:
             else:
                 issues.append(f"{key}: expected account name or null; ignoring")
                 result[key] = None
+        elif key == "reasoning_effort":
+            text = str(value).strip().lower() if value is not None else ""
+            if text in EFFORT_LEVELS:
+                result[key] = text
+            else:
+                issues.append(
+                    f"{key}: expected one of {', '.join(EFFORT_LEVELS)}; using {default}"
+                )
+                result[key] = default
         elif isinstance(default, str):
             if isinstance(value, str) and value.strip():
                 result[key] = value.strip()
@@ -189,6 +204,11 @@ def load_settings(create: bool = False) -> dict:
     settings, issues = normalize_settings(raw)
     for issue in issues:
         sys.stderr.write(f"[!] Settings: {issue}\n")
+    if raw != settings:
+        try:
+            save_settings(settings)
+        except OSError:
+            pass
     return settings
 
 
@@ -213,6 +233,13 @@ def set_setting(key: str, value) -> object:
         else:
             text = str(value).strip()
             settings[key] = text or None
+    elif key == "reasoning_effort":
+        text = str(value).strip().lower()
+        if text not in EFFORT_LEVELS:
+            raise ValueError(
+                f"Setting '{key}' must be one of: {', '.join(EFFORT_LEVELS)}"
+            )
+        settings[key] = text
     else:
         text = str(value).strip()
         if not text:
