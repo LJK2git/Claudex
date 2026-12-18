@@ -9,9 +9,9 @@
   ╚═════╝╚══════╝╚═╝  ╚═╝ ╚═════╝ ╚═════╝ ╚══════╝╚═╝  ╚═╝
 ```
 
-**Agentic file editing · Local context injection · claude.ai — no API key required**
+**Project-folder context · Scoped file write-back · claude.ai — no API key required**
 
-A reverse-engineered CLI client for Claude.ai that brings your local project files directly into the conversation. Navigate to any folder on your PC, load files or entire directories as context, and let Claude read, reason about, and edit your code — writing changes back to disk automatically.
+A reverse-engineered CLI client for Claude.ai that sends your local project files to Claude in the conversation. Run it from a project folder, and Claudex snapshots the project, asks Claude for changes, and writes only the changed files Claude returns back into that folder — with per-file confirmation by default.
 
 > ⚠️ **Disclaimer:** This project is strictly for educational and security research purposes. It demonstrates reverse engineering techniques applied to a public-facing AI service. No API key required — uses browser session replay. Use responsibly.
 
@@ -34,7 +34,7 @@ All requests are processed by Claude.ai's official backend and are fully tied to
 
 CLAUDEX captures Claude.ai browser session credentials (cookies, org ID) and replays them via direct HTTP calls to the internal REST API. It streams responses in real-time using Server-Sent Events (SSE) — exactly like the browser does, but from your terminal.
 
-On top of that, it adds a full **local file context layer**: load files and folders into Claude's context window, use `@path` mentions inline in prompts, and in edit mode Claude tags its code responses with the target filename so the client can write them straight back to disk.
+On top of that, it adds a **local file context layer**: load files and folders into Claude's context window, use `@path` mentions inline in prompts, and in project mode Claude returns changed files as `<file path="...">` blocks that Claudex writes back into the project.
 
 ```
 ┌──────────────┐     ┌───────────────┐     ┌──────────────┐
@@ -46,7 +46,7 @@ On top of that, it adds a full **local file context layer**: load files and fold
 
 ### How It Works
 
-1. **Credential Capture** — Launches real Chrome via CDP, user logs in, tool extracts `sessionKey`, `org_id`, and all cookies automatically
+1. **Credential Capture** — Import a cookie file, paste credentials from DevTools, or opt in to launching Chrome via CDP to extract `sessionKey`, `org_id`, and cookies
 2. **TLS Fingerprinting** — Uses `curl_cffi` with Chrome impersonation to bypass Cloudflare's TLS fingerprint checks
 3. **Session Replay** — Sends prompts to `/api/organizations/{org_id}/chat_conversations/{conv_id}/completion` with captured cookies
 4. **SSE Streaming** — Parses `content_block_delta` events in real-time for word-by-word terminal output
@@ -59,24 +59,23 @@ On top of that, it adds a full **local file context layer**: load files and fold
 
 | Feature | Description |
 |---|---|
-| **CLAUDEX Banner** | Big ASCII logo on startup with orange terminal colors |
-| **Live Streaming** | Word-by-word response streaming via SSE `content_callback` |
+| **Streaming** | Incremental response streaming via SSE |
 | **Local File Context** | Read single files or entire folder trees into Claude's context |
-| **@mention Syntax** | Type `@src/main.py` in any prompt to inject that file inline |
+| **@mention Syntax** | Type `@src/main.py` in an interactive prompt to inject that file inline |
 | **Project Mode** | Sends a whole project folder, gets only changed files back, writes them into the project |
 | **Token-Lean Prompt** | Project mode skips tool schemas, shell access and machine-wide context |
 | **Scoped Writes** | Project writes only accept relative paths inside the project directory |
 | **Write Confirmation** | Per-file `y/N` prompt before anything touches disk (unless auto mode) |
-| **Model Selection** | Switch between Haiku, Sonnet, Opus mid-conversation with `/model` |
-| **Session Memory** | Multi-turn conversations within a single session |
-| **Staged Context** | Queue files with `/file` or `/folder` for the next prompt |
-| **Session Cleanup** | Removes test conversations from Claude.ai history on exit |
+| **Model Selection** | Switch between Haiku, Sonnet, Opus with `/model` |
+| **Multi-Account Cookies** | Import, list, switch, and delete named claude.ai accounts |
+| **Thinking Controls** | Extended thinking and effort levels (`low` … `max`) |
+| **Staged Context** | Queue files with `/file`, `/folder`, or `/image` for the next prompt |
+| **Session Cleanup** | Removes Claude.ai conversations created by Claudex when stealth is on |
 | **Dynamic Timezone** | Auto-detects system timezone (IANA) — no hardcoded fingerprints |
-| **Secure CDP** | DevTools bound to `127.0.0.1` with random ephemeral port |
-| **Safe Credential Storage** | Session stored outside repo with restricted permissions |
-| **Rate Limit Handler** | Auto-fallback to Haiku when rate-limited, with retry logic |
-| **Batch Mode** | Process multiple prompts from a file |
-| **TLS Bypass** | `curl_cffi` Chrome impersonation defeats Cloudflare |
+| **Secure CDP** | DevTools bound to `127.0.0.1` with a random ephemeral port |
+| **Safe Credential Storage** | Accounts stored outside repo with restricted permissions |
+| **Legacy Agentic Mode** | Optional `/project off` mode with markdown code-block writeback and confirmed shell blocks |
+| **TLS Impersonation** | `curl_cffi` Chrome impersonation for claude.ai requests |
 
 ---
 
@@ -84,29 +83,30 @@ On top of that, it adds a full **local file context layer**: load files and fold
 
 ### Prerequisites
 
-- Python 3.9+
-- Google Chrome (for one-time credential extraction)
+- Python 3.10+ (the main client uses modern type-hint syntax)
+- Google Chrome (for optional browser-based credential capture)
 - A Claude.ai account (free tier works)
 
 ### Setup
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-username/claudex.git
-cd claudex
+git clone https://github.com/LJK2git/Claudex.git
+cd Claudex
 
 # Install dependencies
 pip install -r requirements.txt
 ```
 
-> **Note:** This tool uses your real installed Chrome for credential extraction — not Playwright's managed browser.
+> **Note:** This tool uses your real installed Chrome when browser capture is enabled — not Playwright's managed browser.
 
 ### Dependencies
 
 | Package | Purpose |
 |---|---|
 | `curl_cffi` | HTTP client with Chrome TLS fingerprint impersonation |
-| `playwright` | CDP connection to real Chrome for credential extraction |
+| `playwright` | CDP connection to real Chrome for opt-in credential extraction |
+| `prompt_toolkit` | Optional richer input/completion; falls back to plain `input()` |
 
 ---
 
@@ -125,12 +125,9 @@ It starts in **project mode** (`project_mode: true`): every prompt sends the
 current project folder to Claude, and the files Claude returns are written back
 into that folder. No tools or shell commands are involved.
 
-Optional launchers are also available on Windows:
-
-```powershell
-claudex-cli       # terminal coding assistant
-claudex-gateway   # local Anthropic-compatible gateway
-```
+Optional Windows batch helpers are included: `claudex.bat` / `claudex-cli.bat`
+run `claudex_launcher.py`, and `claudex-gateway.bat` runs the local gateway.
+(They assume Python is installed at `C:\Program Files\Python313\python.exe`.)
 
 If a real Claude Code executable is installed, `claudex_launcher.py` starts the
 local gateway and runs Claude Code as an optional frontend; without it, the
@@ -151,7 +148,7 @@ Cookie/account data lives at `~/.local/share/claudex/accounts.json`
 | `auto_fetch_browser` | `false` | launch Chrome + CDP to grab cookies when no session is saved |
 | `default_account` | `null` | account used when `--account` is not passed |
 | `default_model` | `"sonnet"` | model used when `--model` is not passed |
-| `stealth` | `true` | delete the test conversation from history on exit |
+| `stealth` | `true` | delete conversations created by Claudex (after project prompts and on exit) |
 | `auto_mode` | `false` | **manual** by default: ask before writes; `true` = auto |
 | `project_mode` | `true` | send whole project folder and write only the changed files Claude returns |
 | `reasoning` | `true` | enable extended thinking (`thinking_mode: auto`) in CLI + Claude Code |
@@ -163,8 +160,12 @@ python claude_ai_client.py --set auto_fetch_browser=false   # change a setting
 python claude_ai_client.py --set project_mode=true          # ensure project mode is on
 ```
 
-Inside the CLI: `/settings [key value]`, `/accounts`, `/account NAME`, `/import-cookies FILE`.
-Toggle session modes with `/project on|off`, `/auto on|off`, `/thinking on|off`, `/effort low|medium|high|max`.
+Inside the CLI: `/settings [key value]`, `/accounts`, `/account NAME`, `/account delete NAME`, `/import-cookies FILE`.
+`/settings` saves changes to `settings.json`; changing `stealth`, `auto_mode`,
+`project_mode`, `reasoning`, or `reasoning_effort` takes effect immediately.
+Changing `default_account` or `default_model` applies on the next start.
+Session-only toggles (not saved): `/project on|off`, `/auto [on|off]`, `/manual`,
+`/thinking on|off`, `/reasoning on|off`, and `/effort low|medium|high|max`.
 The status bar shows `project`/`agentic`, `manual`/`auto`, and `thinking off` or `thinking <effort>`.
 Paths in `/cd`, `/ls`, `/file`, `/folder`, `/image`, `/save` and `@mentions` accept `~/...` (e.g. `~/code/blindlift`).
 
@@ -207,7 +208,7 @@ Steps:
 2. Open DevTools (F12) → Network tab → find a `completion` request
 3. The URL contains `/organizations/{org_id}/chat_conversations/{conv_id}/`
 4. Copy the full `Cookie:` header value
-5. Paste when prompted
+5. Enter an account name, optional `org_id`/`conv_id`, and the Cookie header when prompted
 
 ---
 
@@ -263,50 +264,53 @@ python claude_ai_client.py --no-stealth
 
   Fixed the empty-input crash and returned the complete updated file.
 
-  my-project ❯ exit
   ◆ cleaning up session...
   ✓ session cleaned
+
+  my-project ❯ exit
 ```
 
 ---
 
 ## ⌨️ Commands
 
-Type `/help` at any time to see all commands.
+These are the slash commands implemented by the native CLI:
 
 ### Session
 
 | Command | Description |
 |---|---|
-| `/model <name>` | Switch model (e.g. `/model haiku`, `/model opus`) |
-| `/models` | List all available models with current selection |
-| `/thinking [on\|off\|low\|medium\|high\|max]` | Show/change thinking mode and effort |
-| `/effort <low\|medium\|high\|max>` | Set thinking effort for this session |
-| `/auto [on\|off]` | Manual (confirm writes) or auto mode |
-| `/project [on\|off]` | Whole-project mode (default) or legacy agentic mode |
-| `/settings [key val]` | Show or change settings |
-| `/stealth on\|off` | Toggle session cleanup on exit |
-| `/new` | Start a fresh conversation (clears context) |
-| `/cleanup` | Delete current session conversation immediately |
-| `/clear-session` | Wipe stored credentials from disk and memory |
-| `exit / quit / q` | Quit (auto-cleans if stealth is on) |
+| `/help` | Print the built-in command menu |
+| `/model [name]` | Show current model or switch model (starts a fresh conversation) |
+| `/models` | List available model aliases with current selection |
+| `/thinking [on\|off\|low\|medium\|high\|max]` | Show or change thinking mode/effort for this session |
+| `/reasoning [on\|off]` | Alias for `/thinking` |
+| `/effort [low\|medium\|high\|max]` | Show or set thinking effort for this session |
+| `/auto [on\|off]` | Manual (confirm writes) or auto mode for this session |
+| `/manual` | Switch to manual mode (confirm writes/commands) |
+| `/project [on\|off]` | Whole-project mode (default) or legacy agentic mode for this session |
+| `/settings [key val]` | Show settings, one key, or persist a key/value change |
+| `/accounts` | List saved cookie accounts |
+| `/account [name]` | Show or switch saved account (remembered as default) |
+| `/account delete <name>` | Delete a saved account |
+| `/import-cookies <file>` | Import accounts from a cookie file |
+| `/cd [path]` | Show or change the working directory |
+| `/ls [path]` | List a directory |
+| `/new` | Start a fresh conversation (cleans up the previous one when stealth is on) |
+| `/clear-session` | Wipe saved credentials from disk/memory and exit |
+| `exit / quit / q` | Quit (cleans up conversations when stealth is on) |
 
-### Files
-
-| Command | Description |
-|---|---|
-| `@path` | Inline a file or folder directly in your prompt |
-| `/file <path>` | Stage a file to be sent with your next prompt |
-| `/folder <path>` | Stage a folder to be sent with your next prompt |
-| `/context` | Show what's currently staged |
-| `/context clear` | Clear all staged files |
-
-### Project & Save
+### Files, Images & Output
 
 | Command | Description |
 |---|---|
-| `/project on\|off` | Toggle whole-project mode (default on) |
-| `/save [dir]` | Extract code blocks from last response and write to disk |
+| `@path` | Inline a file, folder, or image directly in your prompt |
+| `/file <path>` | Stage a file for the next prompt |
+| `/folder <path>` | Stage a folder for the next prompt |
+| `/image <path>` | Attach an image file to the next prompt |
+| `/context` | Show staged files |
+| `/context clear` | Clear staged files |
+| `/save [dir]` | Extract code blocks from the last response and write them (prompts per block) |
 
 ---
 
@@ -366,10 +370,10 @@ python /path/to/Claudex/claude_ai_client.py
 - If Claude does not use `<file>` blocks, Claudex falls back to filename-hinted
   markdown code blocks, still restricted to the project directory and still
   confirmed per file in manual mode.
-- Each project prompt uses a fresh claude.ai conversation, and stealth cleanup
-  deletes it afterward.
-- Limits: up to 600 KB per file and about 600 KB (~150k tokens) of context per
-  prompt; up to 60 text files per folder snapshot.
+- Each project prompt uses a fresh claude.ai conversation; when stealth is on,
+  that conversation is cleaned up after the prompt (and on exit).
+- Limits: 600,000 bytes per file, 600,000 characters of context per prompt
+  (~150k tokens), and up to 60 text files per folder snapshot.
 - `/project off` switches back to the legacy agentic mode; `/project on`
   restores project mode.
 
@@ -377,11 +381,11 @@ python /path/to/Claudex/claude_ai_client.py
 
 ## 📁 File & Folder Context
 
-CLAUDEX can read any text-based file on your PC and inject its contents into Claude's context window.
+CLAUDEX can read text-based files and attach images from your PC into Claude's context.
 
 ### @mention syntax
 
-Type `@path` anywhere in your prompt — CLAUDEX resolves it automatically:
+Type `@path` in an interactive prompt — CLAUDEX resolves it automatically:
 
 ```
 my-project ❯ explain @src/parser.py and how it relates to @src/main.py
@@ -389,7 +393,9 @@ my-project ❯ review the whole @./src folder for security issues
 my-project ❯ what does @config/settings.yaml do?
 ```
 
-### Staging with /file and /folder
+For images, use `@path/to/screenshot.png` or `/image path/to/screenshot.png` to attach the image to your next prompt.
+
+### Staging with /file, /folder, and /image
 
 Stage files in advance so they're included with your next prompt:
 
@@ -410,14 +416,17 @@ only explicitly staged files outside the project are appended as extra context.
 
 CLAUDEX reads any plain-text file: `.py`, `.js`, `.ts`, `.go`, `.rs`, `.java`, `.cs`, `.html`, `.css`, `.json`, `.yaml`, `.toml`, `.md`, `.sql`, `.sh`, `.ps1`, and more.
 
-Automatically skipped: `node_modules/`, `__pycache__/`, `.git/`, `venv/`, `dist/`, `build/`, files over 600 KB, and binary files.
+Automatically skipped in folder scans: ignored directories (`node_modules/`, `__pycache__/`, `.git/`, `venv/`, `dist/`, `build/`, etc.), files over 600,000 bytes, and binary files.
 
 ---
 
 ## 🧓 Legacy Agentic Mode (`/project off`)
 
 With `/project off`, Claudex uses the older agentic prompt and markdown
-code-block writer instead of whole-project snapshots.
+code-block writer instead of whole-project snapshots. In this mode, Claudex
+auto-loads project files when the request looks code-related, and reused
+conversations can stay multi-turn until `/new`, `/model`, account changes, or
+cleanup on exit.
 
 ```bash
 python claude_ai_client.py
@@ -433,12 +442,13 @@ the response, Claudex asks before writing each block unless auto mode is on:
       ✓ Updated: /home/user/code/my-project/src/main.py
 ```
 
-Auto mode in legacy mode can also offer shell commands from Claude's response.
-Project mode never executes shell commands.
+Auto mode in legacy mode can also run shell commands from Claude's response;
+manual mode asks before each command. Project mode never executes shell commands.
 
 ### /save
 
-To write code blocks from the last response without sending a new prompt:
+To write code blocks from the last response without sending a new prompt
+(always asks before writing each block, with `y/N/rename`):
 
 ```
 my-project ❯ /save
@@ -449,15 +459,21 @@ my-project ❯ /save ./output   ← write to a specific directory
 
 ## 🧹 Session Cleanup
 
-Session cleanup (stealth mode) is enabled by default. On exit, CLAUDEX deletes the test conversation from your Claude.ai account so it never appears in your browser sidebar.
+Session cleanup (stealth mode) is enabled by default. Conversations created by
+Claudex are deleted from your Claude.ai account when cleanup runs (after each
+project prompt, on `/new`, `/model`, account change, and on exit). This keeps
+test conversations out of your browser sidebar.
 
 ```bash
-# Disable cleanup (keep conversations visible in browser)
+# Disable cleanup persistently (keep conversations visible in browser)
+python claude_ai_client.py --set stealth=false
+
+# Disable cleanup for one run
 python claude_ai_client.py --no-stealth
 
-# Toggle during session
-/stealth off
-/stealth on
+# Toggle persistently during a session (applies immediately)
+/settings stealth off
+/settings stealth on
 ```
 
 ---
@@ -478,15 +494,16 @@ python claude_ai_client.py [options]
   --set KEY=VALUE       Change a setting (e.g. auto_fetch_browser=false)
   --auto                One-off auto mode (skip write/command confirmations)
   --effort LEVEL        Thinking effort: low | medium | high | max
-  --reasoning           Enable extended thinking
+  --reasoning           Enable extended thinking (on by default via settings)
   --manual              Manual credential input from DevTools
   --login               Open real Chrome to log in and save profile
   --prompt TEXT         Send a single prompt and exit
   --model NAME          Model alias or full name (default: sonnet)
   --file PATH           Attach a file to the prompt (repeatable)
   --folder PATH         Attach a folder to the prompt (repeatable)
-  --no-stealth          Keep conversations in browser history
-  --org-id ID           Pass org ID directly (no saved credentials)
+  --no-stealth          Keep conversations in browser history for this run
+  --org-id ID           Pass org ID directly (with --cookie)
+  --conv-id ID          Pass conversation ID directly (with --org-id/--cookie)
   --cookie TEXT         Pass full Cookie header directly
   --clear-session       Wipe saved credentials from disk
 ```
@@ -520,24 +537,25 @@ claudex
 claudex/
 ├── claude_ai_client.py    # Main client — auth, streaming, REPL, project mode
 ├── claudex_config.py      # Settings + multi-account cookie storage (outside repo)
-├── claudex_core.py        # Shared runtime for CLI and gateway
+├── claudex_core.py        # Streaming runtime used by the gateway
 ├── claudex_gateway.py     # Anthropic-compatible local gateway
-├── claudex_launcher.py    # Claude Code frontend launcher
+├── claudex_launcher.py    # Optional Claude Code frontend launcher (falls back to CLI)
 ├── local_context.py       # File/folder reading, context injection, edit helpers
-├── cli_ui.py              # Terminal input/completion helpers
+├── cli_ui.py              # Optional prompt_toolkit input/completion helpers
+├── claudex.bat / claudex-cli.bat / claudex-gateway.bat  # Windows helpers
 ├── requirements.txt       # Python dependencies
 ├── .gitignore             # Excludes credentials and session data
 └── README.md              # This file
 ```
 
-### Stored on the machine (outside the repo, git-ignored)
+### Stored on the machine
 
 | File / Directory | Location | Contents | Sensitive |
 |---|---|---|---|
 | `settings.json` | `~/.config/claudex/` (Win: `%APPDATA%\claudex\`) | Settings | No |
 | `accounts.json` | `~/.local/share/claudex/` (Win: `%LOCALAPPDATA%\claudex\`) | Account cookies, session keys, org IDs | ✅ YES |
-| `chrome_profile/` | `~/.local/share/claudex/` (Win: `%LOCALAPPDATA%\claudex\`) | Chrome profile used by opt-in auto-fetch | ✅ YES |
-| `last_response.txt` | Project directory | Last AI response cache | No |
+| `chrome_profile/` | `~/.local/share/claudex/` (Win: `%LOCALAPPDATA%\claudex\`) | Chrome profile used by opt-in browser auth | ✅ YES |
+| `last_response.txt` | Claudex script directory (git-ignored) | Last AI response cache | No |
 
 ---
 
@@ -554,13 +572,14 @@ claude_ai_client.py
 │   ├── clear()           — Wipe accounts from disk + memory
 │   └── load()/save()     — Stored outside repo (~/.local/share/claudex/)
 ├── Payload Builder       — Fresh UUIDs + dynamic timezone per request
-├── HTTP Engine           — curl_cffi with Chrome TLS impersonation
-├── SSE Stream Parser     — Real-time content_block_delta extraction
-├── Rate Limit Handler    — Auto-fallback to Haiku + retry
-├── Session Cleanup       — Test conversation deletion on exit
-└── REPL                  — All interactive commands + project mode
+├── HTTP Engine           — curl_cffi with Chrome TLS impersonation (requests fallback)
+├── SSE Stream Parser     — Real-time content_block_delta extraction (text + thinking summaries)
+├── Project Mode          — run_project() + _write_project_changes() (scoped <file> writeback)
+├── Session Cleanup       — Deletes Claudex-created conversations when stealth is on
+└── REPL                  — All interactive commands
     ├── run_project()     — Snapshot project, send prompt, write changed files back
-    └── _write_project_changes() — Parse <file path="..."> blocks and write them
+    ├── _write_project_changes() — Parse <file path="..."> blocks and write them safely
+    └── run_agent()       — Legacy /project off mode (markdown blocks + optional shell)
 
 local_context.py
 ├── read_file()           — Read a single file from disk
@@ -606,7 +625,7 @@ local_context.py
 
 > 🟡 **Before pushing to git:** always run `git status` to verify no sensitive files are staged. If credentials are accidentally committed, the data persists in git history — you must rewrite history with `git filter-repo` or re-initialize the repo.
 
-> 🟡 **Session keys expire periodically.** If you get 401 errors, run `--auto-fetch` again.
+> 🟡 **Session keys expire periodically.** If you get 401 errors, re-import cookies (`--import-cookies`), run `--manual`, or run `--auto-fetch` / `--login` again.
 
 ---
 
