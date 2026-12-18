@@ -153,6 +153,7 @@ Cookie/account data lives at `~/.local/share/claudex/accounts.json`
 | `project_mode` | `true` | send whole project folder and write only the changed files Claude returns |
 | `reasoning` | `true` | enable extended thinking (`thinking_mode: auto`) in CLI + Claude Code |
 | `reasoning_effort` | `"high"` | thinking effort: `low`, `medium`, `high`, `max` (CLI + Claude Code) |
+| `request_timeout` | `600` | timeout in seconds for a claude.ai response (30–3600) |
 
 ```bash
 python claude_ai_client.py --settings                       # show settings + paths

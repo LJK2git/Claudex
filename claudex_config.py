@@ -25,6 +25,7 @@ DEFAULT_SETTINGS = {
     "project_mode": True,
     "reasoning": True,
     "reasoning_effort": "high",
+    "request_timeout": 600,
 }
 
 EFFORT_LEVELS = ("low", "medium", "high", "max")
@@ -38,6 +39,7 @@ SETTING_DESCRIPTIONS = {
     "project_mode": "send whole project folder and write only the changed files Claude returns",
     "reasoning": "enable extended thinking (thinking_mode auto) by default",
     "reasoning_effort": "thinking effort: low | medium | high | max",
+    "request_timeout": "HTTP response timeout in seconds (30-3600)",
 }
 
 
@@ -143,6 +145,18 @@ def coerce_bool(value) -> bool:
     raise ValueError(f"Expected true/false, got {value!r}")
 
 
+def coerce_timeout(value) -> int:
+    if isinstance(value, bool):
+        raise ValueError("Expected timeout in seconds (30-3600)")
+    try:
+        seconds = int(float(value))
+    except (TypeError, ValueError):
+        raise ValueError("Expected timeout in seconds (30-3600)")
+    if not 30 <= seconds <= 3600:
+        raise ValueError("Expected timeout in seconds (30-3600)")
+    return seconds
+
+
 def normalize_settings(data) -> tuple[dict, list[str]]:
     result = dict(data) if isinstance(data, dict) else {}
     # Old setting; auto_mode now controls both edits and code-block writes.
@@ -175,6 +189,14 @@ def normalize_settings(data) -> tuple[dict, list[str]]:
             else:
                 issues.append(
                     f"{key}: expected one of {', '.join(EFFORT_LEVELS)}; using {default}"
+                )
+                result[key] = default
+        elif key == "request_timeout":
+            try:
+                result[key] = coerce_timeout(value)
+            except ValueError:
+                issues.append(
+                    f"{key}: expected seconds between 30 and 3600; using {default}"
                 )
                 result[key] = default
         elif isinstance(default, str):
@@ -242,6 +264,11 @@ def set_setting(key: str, value) -> object:
                 f"Setting '{key}' must be one of: {', '.join(EFFORT_LEVELS)}"
             )
         settings[key] = text
+    elif key == "request_timeout":
+        try:
+            settings[key] = coerce_timeout(value)
+        except ValueError as exc:
+            raise ValueError(f"Setting '{key}': {exc}")
     else:
         text = str(value).strip()
         if not text:

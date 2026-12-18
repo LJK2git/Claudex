@@ -1047,6 +1047,10 @@ def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
     endpoint = (f"{URL_BASE}/api/organizations/{creds.org_id}"
                 f"/chat_conversations/{conv_id}/completion")
     headers  = _make_headers(creds)
+    try:
+        request_timeout = float(load_settings().get("request_timeout", 600))
+    except (TypeError, ValueError):
+        request_timeout = 600.0
 
     parts    = []
     buffer   = ""
@@ -1114,9 +1118,11 @@ def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
     try:
         if HAS_CFFI:
             resp = cffi_requests.post(endpoint, json=payload, headers=headers,
-                                      impersonate="chrome", content_callback=on_chunk, timeout=180)
+                                      impersonate="chrome", content_callback=on_chunk,
+                                      timeout=request_timeout)
         else:
-            resp = std_requests.post(endpoint, json=payload, headers=headers, timeout=180)
+            resp = std_requests.post(endpoint, json=payload, headers=headers,
+                                     timeout=request_timeout)
     except Exception as e:
         return None, f"Request error: {e}"
 
