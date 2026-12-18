@@ -148,7 +148,7 @@ Cookie/account data lives at `~/.local/share/claudex/accounts.json`
 | `auto_fetch_browser` | `false` | launch Chrome + CDP to grab cookies when no session is saved |
 | `default_account` | `null` | account used when `--account` is not passed |
 | `default_model` | `"sonnet"` | model used when `--model` is not passed |
-| `stealth` | `true` | delete conversations created by Claudex (after project prompts and on exit) |
+| `stealth` | `false` | opt in to deleting conversations created by Claudex (after project prompts and on exit) |
 | `auto_mode` | `false` | **manual** by default: ask before writes; `true` = auto |
 | `project_mode` | `true` | send whole project folder and write only the changed files Claude returns |
 | `reasoning` | `true` | enable extended thinking (`thinking_mode: auto`) in CLI + Claude Code |
@@ -243,8 +243,8 @@ python claude_ai_client.py --file src/main.py --file utils/helpers.py
 # Choose a model
 python claude_ai_client.py --model opus
 
-# Disable session cleanup (keep conversations in browser history)
-python claude_ai_client.py --no-stealth
+# Opt in to deleting conversations after prompts (off by default)
+python claude_ai_client.py --set stealth=true
 ```
 
 ---
@@ -460,21 +460,21 @@ my-project ❯ /save ./output   ← write to a specific directory
 
 ## 🧹 Session Cleanup
 
-Session cleanup (stealth mode) is enabled by default. Conversations created by
-Claudex are deleted from your Claude.ai account when cleanup runs (after each
-project prompt, on `/new`, `/model`, account change, and on exit). This keeps
-test conversations out of your browser sidebar.
+Session cleanup (stealth mode) is **off by default**. When enabled,
+conversations created by Claudex are deleted from your Claude.ai account when
+cleanup runs (after each project prompt, on `/new`, `/model`, account change,
+and on exit).
 
 ```bash
-# Disable cleanup persistently (keep conversations visible in browser)
+# Opt in persistently (delete Claudex-created conversations)
+python claude_ai_client.py --set stealth=true
+
+# Disable cleanup persistently (default)
 python claude_ai_client.py --set stealth=false
 
-# Disable cleanup for one run
-python claude_ai_client.py --no-stealth
-
 # Toggle persistently during a session (applies immediately)
-/settings stealth off
 /settings stealth on
+/settings stealth off
 ```
 
 ---
@@ -502,7 +502,7 @@ python claude_ai_client.py [options]
   --model NAME          Model alias or full name (default: sonnet)
   --file PATH           Attach a file to the prompt (repeatable)
   --folder PATH         Attach a folder to the prompt (repeatable)
-  --no-stealth          Keep conversations in browser history for this run
+  --no-stealth          Force cleanup off for this run (cleanup is off by default)
   --org-id ID           Pass org ID directly (with --cookie)
   --conv-id ID          Pass conversation ID directly (with --org-id/--cookie)
   --cookie TEXT         Pass full Cookie header directly

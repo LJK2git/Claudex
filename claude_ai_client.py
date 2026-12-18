@@ -2022,7 +2022,7 @@ def main():
         return
 
     model    = resolve_model(args.model or settings.get("default_model") or "sonnet")
-    stealth  = bool(settings.get("stealth", True)) and not args.no_stealth
+    stealth  = bool(settings.get("stealth", False)) and not args.no_stealth
     auto_mode = bool(settings.get("auto_mode", False)) or args.auto
     project_mode = bool(settings.get("project_mode", True))
     enable_reasoning = bool(settings.get("reasoning", True)) or args.reasoning
