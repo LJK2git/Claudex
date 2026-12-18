@@ -39,6 +39,14 @@ from cli_ui import (
     ClaudeCodePrompt, print_welcome, cycle_permission_mode, MODE_LABELS,
     save_clipboard_image, HAS_PT,
 )
+from claudex_config import (
+    DEFAULT_SETTINGS, SETTING_DESCRIPTIONS,
+    accounts_path, settings_path, chrome_profile_dir,
+    load_settings, save_settings, set_setting,
+    load_accounts, save_accounts, resolve_account_name,
+    parse_cookie_header, parse_cookie_records, session_key_from_cookies,
+    ensure_private_dir,
+)
 
 # ═══════════════════════════════════════════════════════════
 #  DEPENDENCY CHECK
@@ -55,25 +63,21 @@ try:
 except ImportError:
     std_requests = None
 
-if not HAS_CFFI and not std_requests:
-    print("[!] pip install curl_cffi")
-    sys.exit(1)
+# HTTP clients are only required when actually talking to claude.ai, so
+# --settings / --accounts / --import-cookies work without them installed.
 
 # ═══════════════════════════════════════════════════════════
 #  CONSTANTS & MODELS
 # ═══════════════════════════════════════════════════════════
 
 DIR     = os.path.dirname(os.path.abspath(__file__))
-PROFILE = os.path.join(DIR, "claude_profile")
+PROFILE = chrome_profile_dir()
 
-if sys.platform == "win32":
-    _CONFIG_DIR = os.path.join(
-        os.environ.get("APPDATA", os.path.expanduser("~")), "claude_re"
-    )
-else:
-    _CONFIG_DIR = os.path.expanduser("~/.config/claude_re")
-os.makedirs(_CONFIG_DIR, exist_ok=True)
-CRED_FILE = os.path.join(_CONFIG_DIR, "claude_session.json")
+# Settings live in ~/.config/claudex/settings.json (Windows: %APPDATA%\claudex).
+# Cookies/accounts live in ~/.local/share/claudex/accounts.json
+# (Windows: %LOCALAPPDATA%\claudex) so credentials never sit in the repo.
+CRED_FILE     = accounts_path()
+SETTINGS_FILE = settings_path()
 
 URL_BASE      = "https://claude.ai"
 UA            = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -212,15 +216,33 @@ def _print_banner():
     print(grey("  agentic file editing · local context · claude.ai"))
     print()
 
-def _status_bar(model, work_dir, mode="default", reasoning=False):
+def _status_bar(model, work_dir, mode="default", reasoning=False, account=None):
     cwd_short = os.path.basename(work_dir) or work_dir
     label = MODE_LABELS.get(mode, mode)
     reason_label = green("reasoning") if reasoning else grey("no-reasoning")
-    print("  " + " ".join([
-        bold(orange("claudex")), grey("·"), cyan(cwd_short), grey("·"),
-        grey(model), grey("·"), yellow(label), grey("·"), reason_label,
-    ]))
+    parts = [bold(orange("claudex")), grey("·")]
+    if account:
+        parts += [cyan(account), grey("·")]
+    parts += [
+        cyan(cwd_short), grey("·"), grey(model), grey("·"),
+        yellow(label), grey("·"), reason_label,
+    ]
+    print("  " + " ".join(parts))
     print(grey("  " + "─" * 60))
+
+def _print_settings(settings):
+    print()
+    print(f"  {bold(orange('Settings'))}  {grey(settings_path())}")
+    print(grey("  " + "─" * 68))
+    for key, default in DEFAULT_SETTINGS.items():
+        value = settings.get(key, default)
+        shown = json.dumps(value) if not isinstance(value, str) else value
+        desc = SETTING_DESCRIPTIONS.get(key, "")
+        print(f"  {cyan(f'{key:<20}')} {white(f'{shown:<10}')} {grey(desc)}")
+    for key in sorted(k for k in settings if k not in DEFAULT_SETTINGS):
+        print(f"  {cyan(f'{key:<20}')} {white(str(settings[key]))}")
+    print(grey("  change with:  claude_ai_client.py --set KEY=VALUE   or edit the JSON file"))
+    print()
 
 def _action(symbol, text, color_fn=None):
     msg = color_fn(text) if color_fn else text
@@ -282,6 +304,9 @@ def _print_help():
         row("/model <name>",   "switch model"),
         row("/models",         "list models"),
         row("/reasoning <on|off>", "toggle extended thinking (default off)"),
+        row("/account [name]", "show / switch saved account"),
+        row("/accounts", "list saved cookie accounts"),
+        row("/settings [key val]", "show or change settings"),
         row("/permissions",    "default | acceptEdits | plan | bypass"),
         row("/plan",           "plan mode (no writes)"),
         row("/init",           "write CLAUDE.md"),
@@ -378,41 +403,290 @@ class CredentialManager:
     def __init__(self):
         self.org_id = self.conv_id = self.session_key = None
         self.cookies = {}
+        self.account = None
+        self.load_error = None
+        self.last_import = {}
 
-    def load(self):
-        if not os.path.exists(CRED_FILE): return False
-        try:
-            with open(CRED_FILE, encoding="utf-8") as f:
-                d = json.load(f)
-        except (OSError, json.JSONDecodeError) as exc:
-            _warn(f"Could not load saved credentials: {exc}")
+    def _apply_record(self, name, record):
+        self.account = name
+        self.org_id = record.get("org_id") or None
+        self.conv_id = record.get("conv_id") or None
+        self.session_key = record.get("session_key") or ""
+        self.cookies = dict(record.get("cookies") or {})
+        if not self.org_id:
+            self.org_id = self.cookies.get("lastActiveOrg")
+        if not self.session_key:
+            self.session_key = session_key_from_cookies(self.cookies)
+        if self.session_key:
+            self.cookies.setdefault("sessionKey", self.session_key)
+        if self.org_id:
+            self.cookies.setdefault("lastActiveOrg", self.org_id)
+        return bool(self.session_key)
+
+    def load(self, account=None):
+        self.load_error = None
+        accounts = load_accounts()
+        if account:
+            try:
+                resolved = resolve_account_name(account, accounts)
+            except KeyError as exc:
+                self.load_error = str(exc)
+                return False
+            if not resolved:
+                saved = ", ".join(accounts) or "(none)"
+                self.load_error = f"Account '{account}' not found. Saved accounts: {saved}"
+                return False
+            return self._apply_record(resolved, accounts[resolved])
+        if not accounts:
             return False
-        self.org_id      = d.get("org_id")
-        self.conv_id     = d.get("conv_id")
-        self.session_key = d.get("session_key")
-        self.cookies     = d.get("cookies", {})
-        return bool(self.org_id and self.session_key)
+        settings = load_settings()
+        wanted = settings.get("default_account")
+        if wanted:
+            try:
+                resolved = resolve_account_name(wanted, accounts)
+            except KeyError as exc:
+                self.load_error = str(exc)
+                return False
+            if resolved:
+                return self._apply_record(resolved, accounts[resolved])
+            self.load_error = (
+                f"default_account '{wanted}' not found. "
+                f"Saved accounts: {', '.join(accounts)}"
+            )
+            return False
+        if len(accounts) == 1:
+            only = next(iter(accounts))
+            return self._apply_record(only, accounts[only])
+        self.load_error = (
+            "Multiple accounts saved; choose one with --account NAME or /account NAME. "
+            f"Saved accounts: {', '.join(accounts)}"
+        )
+        return False
 
-    def save(self):
-        with open(CRED_FILE, "w") as f:
-            json.dump({"org_id": self.org_id, "conv_id": self.conv_id,
-                       "session_key": self.session_key, "cookies": self.cookies}, f, indent=2)
+    def save(self, account=None):
+        name = account or self.account or "default"
+        if self.session_key:
+            self.cookies.setdefault("sessionKey", self.session_key)
+        if self.org_id:
+            self.cookies.setdefault("lastActiveOrg", self.org_id)
+        accounts = load_accounts()
+        accounts[name] = {
+            "name": name,
+            "org_id": self.org_id,
+            "conv_id": self.conv_id,
+            "session_key": self.session_key,
+            "cookies": dict(self.cookies),
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(
+                timespec="seconds"
+            ),
+        }
+        save_accounts(accounts)
+        self.account = name
+        settings = load_settings(create=True)
         try:
-            if sys.platform != "win32":
-                os.chmod(CRED_FILE, stat.S_IRUSR | stat.S_IWUSR)
-        except: pass
-        _ok(f"Credentials saved → {CRED_FILE}")
+            current = resolve_account_name(settings.get("default_account"), accounts)
+        except KeyError:
+            current = None
+        if not current:
+            set_setting("default_account", name)
+        _ok(f"Credentials saved → {accounts_path()}  [{name}]")
 
     def clear(self):
         self.org_id = self.conv_id = self.session_key = None
         self.cookies = {}
-        if os.path.exists(CRED_FILE):
-            os.remove(CRED_FILE)
-            _ok(f"Credentials deleted: {CRED_FILE}")
+        self.account = None
+        path = accounts_path()
+        if os.path.exists(path):
+            os.remove(path)
+            _ok(f"Credentials deleted: {path}")
         else:
-            _info("No credential file found.")
+            _info(f"No saved credentials found ({path})")
+        try:
+            settings = load_settings()
+            if settings.get("default_account"):
+                settings["default_account"] = None
+                save_settings(settings)
+        except OSError:
+            pass
 
-    def manual_input(self):
+    def list_accounts(self):
+        accounts = load_accounts()
+        if not accounts:
+            _info(f"No saved accounts ({accounts_path()})")
+            _info("Import cookies:  python claude_ai_client.py --import-cookies cookies.txt")
+            return 0
+        default = None
+        wanted = load_settings().get("default_account")
+        if wanted:
+            try:
+                default = resolve_account_name(wanted, accounts)
+            except KeyError:
+                default = None
+        if default is None and len(accounts) == 1:
+            default = next(iter(accounts))
+        if default is None and self.account in accounts:
+            default = self.account
+        print()
+        print(f"  {bold(orange('Saved accounts'))}  {grey(accounts_path())}")
+        print(grey("  " + "─" * 76))
+        for name, rec in accounts.items():
+            active = name == default
+            marker = orange("●") if active else grey("○")
+            org = rec.get("org_id") or "?"
+            key = rec.get("session_key") or ""
+            key_short = (key[:20] + "…") if len(key) > 20 else key
+            suffix = green("  default") if active else ""
+            print(
+                f"  {marker} {cyan(f'{name:<22}')} "
+                f"{grey('org')} {org:<38} {grey('key')} {key_short}{suffix}"
+            )
+        print()
+        return len(accounts)
+
+    def use_account(self, name, persist=True):
+        accounts = load_accounts()
+        try:
+            resolved = resolve_account_name(name, accounts)
+        except KeyError as exc:
+            self.load_error = str(exc)
+            _err(self.load_error)
+            return False
+        if not resolved:
+            saved = ", ".join(accounts) or "(none)"
+            self.load_error = f"Account '{name}' not found. Saved accounts: {saved}"
+            _err(self.load_error)
+            return False
+        if persist:
+            set_setting("default_account", resolved)
+        self.load_error = None
+        return self._apply_record(resolved, accounts[resolved])
+
+    def delete_account(self, name):
+        accounts = load_accounts()
+        try:
+            resolved = resolve_account_name(name, accounts)
+        except KeyError as exc:
+            _err(str(exc))
+            return False
+        if not resolved:
+            saved = ", ".join(accounts) or "(none)"
+            _err(f"Account '{name}' not found. Saved accounts: {saved}")
+            return False
+        was_active = resolved == self.account
+        del accounts[resolved]
+        save_accounts(accounts)
+        settings = load_settings()
+        if settings.get("default_account") == resolved:
+            set_setting("default_account", None)
+        if was_active:
+            self.org_id = self.conv_id = self.session_key = None
+            self.cookies = {}
+            self.account = None
+            if accounts:
+                remaining_default = settings.get("default_account")
+                if len(accounts) == 1:
+                    new_name = next(iter(accounts))
+                elif remaining_default in accounts:
+                    new_name = remaining_default
+                else:
+                    new_name = None
+                if new_name:
+                    self._apply_record(new_name, accounts[new_name])
+                    set_setting("default_account", new_name)
+        _ok(f"Removed account: {resolved}")
+        return True
+
+    def import_cookies(self, path, preferred_account=None):
+        if path == "-":
+            text = sys.stdin.read()
+        else:
+            expanded = os.path.expanduser(path)
+            if not os.path.isfile(expanded):
+                _err(f"Cookie file not found: {expanded}")
+                return False
+            try:
+                with open(expanded, encoding="utf-8-sig", errors="replace") as fh:
+                    text = fh.read()
+            except OSError as exc:
+                _err(f"Could not read cookie file: {exc}")
+                return False
+
+        records = parse_cookie_records(text)
+        if not records:
+            cookies = parse_cookie_header(text)
+            if session_key_from_cookies(cookies):
+                records = [(preferred_account or "default", text.strip())]
+
+        if not records:
+            _err('No cookie records found. Expected: Name "sessionKey=...; lastActiveOrg=..."')
+            return False
+
+        accounts = load_accounts()
+        existing_names = set(accounts)
+        touched = []
+        skipped = []
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+        for name, raw_cookie in records:
+            cookies = parse_cookie_header(raw_cookie)
+            session_key = session_key_from_cookies(cookies)
+            if not session_key:
+                if name not in skipped:
+                    skipped.append(name)
+                continue
+            org_id = cookies.get("lastActiveOrg") or None
+            old = accounts.get(name) or {}
+            accounts[name] = {
+                "name": name,
+                "org_id": org_id or old.get("org_id"),
+                "conv_id": old.get("conv_id"),
+                "session_key": session_key,
+                "cookies": cookies,
+                "updated_at": now,
+            }
+            if name not in touched:
+                touched.append(name)
+
+        if not touched:
+            _err("No usable sessionKey found in any cookie record")
+            return False
+
+        save_accounts(accounts)
+        added = [name for name in touched if name not in existing_names]
+        updated = [name for name in touched if name in existing_names]
+
+        settings = load_settings(create=True)
+        preferred = None
+        if preferred_account:
+            try:
+                preferred = resolve_account_name(preferred_account, accounts)
+            except KeyError as exc:
+                _warn(str(exc))
+            if preferred:
+                set_setting("default_account", preferred)
+            else:
+                _warn(f"Account '{preferred_account}' was not in the imported file")
+        if not preferred:
+            current = settings.get("default_account")
+            try:
+                current_ok = bool(current and resolve_account_name(current, accounts))
+            except KeyError:
+                current_ok = False
+            if not current_ok:
+                set_setting("default_account", touched[0])
+
+        self.last_import = {
+            "touched": touched, "added": added, "updated": updated, "skipped": skipped,
+        }
+        _ok(f"Imported {len(touched)} account(s) → {accounts_path()}")
+        _info(f"added {len(added)}, updated {len(updated)}, skipped {len(skipped)}")
+        if skipped:
+            _warn(f"Skipped (no sessionKey): {', '.join(skipped)}")
+        default = load_settings().get("default_account")
+        _info(f"default account: {default or '(none)'}")
+        return True
+
+    def manual_input(self, account=None):
         print()
         print(grey("  ┌─ Manual Credential Input " + "─"*32 + "┐"))
         print(grey("  │") + "  1. Open https://claude.ai — send a message")
@@ -420,35 +694,59 @@ class CredentialManager:
         print(grey("  │") + "  3. URL: /organizations/{org_id}/chat_conversations/{conv_id}/")
         print(grey("  │") + "  4. Copy the Cookie header value")
         print(grey("  └" + "─"*58 + "┘"))
-        self.org_id  = input(f"  {orange('❯')} org_id: ").strip()
-        self.conv_id = input(f"  {orange('❯')} conv_id (or 'new'): ").strip()
-        if self.conv_id.lower() == "new":
+        default_name = account or self.account or "default"
+        entered = input(f"  {orange('❯')} account name [{default_name}]: ").strip()
+        name = entered or default_name
+        self.org_id = input(
+            f"  {orange('❯')} org_id (Enter = lastActiveOrg cookie): "
+        ).strip() or None
+        conv = input(f"  {orange('❯')} conv_id (or 'new'): ").strip()
+        if not conv or conv.lower() == "new":
             self.conv_id = str(uuid.uuid4())
             _ok(f"Generated conv_id: {self.conv_id}")
+        else:
+            self.conv_id = conv
         raw = input(f"  {orange('❯')} Cookie header: ").strip()
+        self.account = name
         self._parse_cookies(raw)
+        if not self.org_id:
+            self.org_id = self.cookies.get("lastActiveOrg")
+        if not self.session_key:
+            _err("No sessionKey cookie found; account not saved")
+            return False
         self.save()
+        return True
 
     def _parse_cookies(self, raw):
-        self.cookies = {}
-        for part in raw.split(";"):
-            part = part.strip()
-            if "=" in part:
-                k, v = part.split("=", 1)
-                self.cookies[k.strip()] = v.strip()
-        self.session_key = self.cookies.get("sessionKey", "")
+        self.cookies = parse_cookie_header(raw)
+        self.session_key = session_key_from_cookies(self.cookies)
         if not self.session_key:
             _warn("No sessionKey found in cookies")
+        return bool(self.session_key)
 
-    def auto_fetch(self):
+    def ensure_org_id(self):
+        if self.org_id:
+            return True
+        org = (self.cookies or {}).get("lastActiveOrg")
+        if org:
+            self.org_id = org
+            return True
+        fetched = _fetch_org_id(self)
+        if not fetched:
+            return False
+        self.org_id = fetched
+        self.cookies.setdefault("lastActiveOrg", fetched)
+        return True
+
+    def auto_fetch(self, account=None):
         chrome = _find_chrome()
         if not chrome:
-            _err("Chrome not found. Use --manual instead.")
+            _err("Chrome not found. Use --manual or --import-cookies instead.")
             return False
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
-            _err("pip install playwright")
+            _err("pip install playwright (or use --import-cookies / --manual)")
             return False
         _warn("This uses your authenticated browser session. Credentials are sensitive.")
         input(f"\n  {orange('❯')} Press ENTER to launch Chrome...")
@@ -473,8 +771,6 @@ class CredentialManager:
             self.cookies = {}
             for c in ctx.cookies("https://claude.ai"):
                 self.cookies[c["name"]] = c["value"]
-                if c["name"] == "sessionKey":
-                    self.session_key = c["value"]
             for page in ctx.pages:
                 if "claude.ai" not in page.url: continue
                 try:
@@ -500,8 +796,14 @@ class CredentialManager:
         if not self.conv_id: self.conv_id = str(uuid.uuid4())
         _info("Closing Chrome...")
         proc.terminate()
+        self.session_key = session_key_from_cookies(self.cookies)
+        if not self.org_id:
+            self.org_id = self.cookies.get("lastActiveOrg")
         if self.session_key:
             _ok(f"Session key: {self.session_key[:25]}...")
+            default_name = account or self.account or "default"
+            entered = input(f"  {orange('❯')} account name [{default_name}]: ").strip()
+            self.account = entered or default_name
             self.save()
             return True
         _err("No sessionKey cookie found")
@@ -519,6 +821,27 @@ def _make_headers(creds):
     return {"User-Agent": UA, "Accept": "text/event-stream",
             "Content-Type": "application/json", "Referer": "https://claude.ai/",
             "Origin": "https://claude.ai", "Cookie": creds.cookie_header()}
+
+def _fetch_org_id(creds):
+    url = f"{URL_BASE}/api/organizations"
+    headers = {"User-Agent": UA, "Accept": "application/json",
+               "Referer": "https://claude.ai/", "Origin": "https://claude.ai",
+               "Cookie": creds.cookie_header()}
+    try:
+        if HAS_CFFI:
+            resp = cffi_requests.get(url, headers=headers, impersonate="chrome", timeout=15)
+        elif std_requests:
+            resp = std_requests.get(url, headers=headers, timeout=15)
+        else:
+            return None
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return data[0].get("uuid") or data[0].get("id")
+    except Exception:
+        pass
+    return None
 
 def _delete_conversation(creds, conv_id):
     url = f"{URL_BASE}/api/organizations/{creds.org_id}/chat_conversations/{conv_id}"
@@ -775,8 +1098,9 @@ def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
             except: pass
             # Cloudflare / auth errors
             if "Just a moment" in full_raw or "cloudflare" in full_raw.lower():
-                return None, "Cloudflare blocked — run --auto-fetch again"
-            if sc[0] == 401: return None, "Session expired — run --auto-fetch"
+                return None, "Cloudflare blocked — try again or re-import cookies for this account"
+            if sc[0] == 401:
+                return None, "Session expired — re-import cookies (--import-cookies FILE) or switch account (--account NAME)"
             if sc[0] == 429: return None, f"Rate limited (HTTP 429)"
             return None, f"HTTP {sc[0]}: {full_raw[:200]}"
 
@@ -1282,7 +1606,7 @@ def _get_free_port():
         return s.getsockname()[1]
 
 def _launch_real_chrome(chrome_path, url="https://claude.ai"):
-    os.makedirs(PROFILE, exist_ok=True)
+    ensure_private_dir(PROFILE)
     cdp_port = _get_free_port()
     cmd = [chrome_path, f"--remote-debugging-port={cdp_port}",
            "--remote-debugging-address=127.0.0.1", f"--user-data-dir={PROFILE}",
@@ -1336,13 +1660,26 @@ def main():
 
     ap = argparse.ArgumentParser(description="CLAUDEX — Agentic CLI for Claude.ai")
     ap.add_argument("--login",         action="store_true")
-    ap.add_argument("--auto-fetch",    action="store_true")
+    ap.add_argument("--auto-fetch",    action="store_true",
+                    help="one-off: launch Chrome + CDP to grab cookies")
     ap.add_argument("--manual",        action="store_true")
     ap.add_argument("--prompt",        type=str)
-    ap.add_argument("--model",         type=str, default="sonnet")
+    ap.add_argument("--model",         type=str)
     ap.add_argument("--org-id",        type=str)
     ap.add_argument("--conv-id",       type=str)
     ap.add_argument("--cookie",        type=str)
+    ap.add_argument("--import-cookies", type=str, metavar="FILE",
+                    help="import accounts from a file of: Name \"sessionKey=...; ...\"")
+    ap.add_argument("--accounts",      action="store_true",
+                    help="list saved cookie accounts")
+    ap.add_argument("--account",       type=str, metavar="NAME",
+                    help="use this saved account (and remember it)")
+    ap.add_argument("--delete-account", type=str, metavar="NAME",
+                    help="delete a saved account")
+    ap.add_argument("--settings",      action="store_true",
+                    help="show settings and file locations")
+    ap.add_argument("--set",           action="append", metavar="KEY=VALUE",
+                    help="change a setting, e.g. --set auto_fetch_browser=false")
     ap.add_argument("--no-stealth",    action="store_true")
     ap.add_argument("--no-auto-write", action="store_true")
     ap.add_argument("--reasoning",     action="store_true")
@@ -1351,32 +1688,103 @@ def main():
     ap.add_argument("--folder", type=str, action="append", metavar="PATH")
     args = ap.parse_args()
 
+    settings = load_settings(create=True)
+
+    if args.set:
+        for item in args.set:
+            if "=" not in item:
+                _err(f"expected KEY=VALUE, got: {item}")
+                return
+            key, value = item.split("=", 1)
+            try:
+                new_value = set_setting(key.strip(), value)
+            except (KeyError, ValueError) as exc:
+                _err(str(exc))
+                return
+            shown = json.dumps(new_value) if not isinstance(new_value, str) else new_value
+            _ok(f"{key.strip()} = {shown}")
+        settings = load_settings()
+
+    other_action = any([
+        args.clear_session, args.login, args.accounts, args.delete_account,
+        args.import_cookies, args.auto_fetch, args.manual, args.prompt,
+        args.org_id, args.cookie,
+    ])
+    if args.set and not other_action and not args.settings:
+        _print_settings(settings)
+        return
+    if args.settings:
+        _print_settings(settings)
+        if not other_action:
+            return
+
     if args.clear_session:
         CredentialManager().clear(); return
     if args.login:
         do_login(); return
 
     creds = CredentialManager()
+
+    if args.accounts:
+        if args.account:
+            creds.use_account(args.account)
+        creds.list_accounts()
+        return
+
+    if args.delete_account:
+        creds.delete_account(args.delete_account); return
+
+    if args.import_cookies:
+        if not creds.import_cookies(args.import_cookies,
+                                    preferred_account=args.account):
+            return
+        creds.list_accounts()
+        if not args.prompt:
+            return
+
     if args.auto_fetch:
-        if not creds.auto_fetch(): return
+        if not creds.auto_fetch(account=args.account): return
     elif args.manual:
-        creds.manual_input()
+        if not creds.manual_input(account=args.account): return
     elif args.org_id and args.cookie:
+        creds.account = args.account or settings.get("default_account") or "default"
         creds.org_id  = args.org_id
         creds.conv_id = args.conv_id or str(uuid.uuid4())
         creds._parse_cookies(args.cookie)
+        if not creds.org_id:
+            creds.org_id = creds.cookies.get("lastActiveOrg")
         creds.save()
-    elif not creds.load():
-        _warn("No saved credentials; starting browser login...")
-        if not creds.auto_fetch(): return
+    elif args.account:
+        if not creds.use_account(args.account): return
+    else:
+        if not creds.load():
+            if creds.load_error:
+                _err(creds.load_error)
+                return
+            if settings.get("auto_fetch_browser"):
+                _warn("No saved credentials; auto_fetch_browser is on — launching Chrome...")
+                if not creds.auto_fetch(): return
+            else:
+                _err("No saved credentials.")
+                _info("Import cookie file:  python claude_ai_client.py --import-cookies cookies.txt")
+                _info("Enable auto fetch:   python claude_ai_client.py --set auto_fetch_browser=true")
+                _info(f"Settings: {settings_path()}")
+                return
 
+    if not creds.org_id and not creds.ensure_org_id():
+        _err("Could not determine org_id for this account "
+             "(no lastActiveOrg cookie and /api/organizations failed)")
+        return
     if not creds.is_valid():
         _err("Invalid credentials"); return
+    if not HAS_CFFI and std_requests is None:
+        _err("No HTTP client installed. Run: pip install curl_cffi")
+        return
 
-    model    = resolve_model(args.model)
-    stealth  = not args.no_stealth
-    auto_write = not args.no_auto_write
-    enable_reasoning = args.reasoning
+    model    = resolve_model(args.model or settings.get("default_model") or "sonnet")
+    stealth  = bool(settings.get("stealth", True)) and not args.no_stealth
+    auto_write = bool(settings.get("auto_write", True)) and not args.no_auto_write
+    enable_reasoning = bool(settings.get("reasoning", False)) or args.reasoning
     work_dir = os.getcwd()
     session  = {"conv_id": None, "created": False}
     staged_files = _load_requested_context(args.file, args.folder, work_dir)
@@ -1388,8 +1796,9 @@ def main():
             _ok("session cleaned")
             session["conv_id"] = None; session["created"] = False
 
-    _status_bar(model, work_dir, reasoning=enable_reasoning)
-    _info(f"creds   {CRED_FILE}")
+    _status_bar(model, work_dir, reasoning=enable_reasoning, account=creds.account)
+    _info(f"account {creds.account or '?'}  ({accounts_path()})")
+    _info(f"settings {settings_path()}")
     _info(f"http    {'curl_cffi' if HAS_CFFI else 'requests'}")
     print(grey("  Type /help for commands, exit to quit"))
     print()
@@ -1444,7 +1853,8 @@ def main():
                             session["conv_id"] = None; session["created"] = False
                             model = new
                             _ok(f"model → {model}")
-                            _status_bar(model, work_dir, reasoning=enable_reasoning)
+                            _status_bar(model, work_dir, reasoning=enable_reasoning,
+                                        account=creds.account)
                         else:
                              _info(f"already on {model}")
 
@@ -1460,7 +1870,96 @@ def main():
                             _ok("reasoning → off")
                         else:
                             _err("usage: /reasoning <on|off>")
-                        _status_bar(model, work_dir, reasoning=enable_reasoning)
+                        _status_bar(model, work_dir, reasoning=enable_reasoning,
+                                    account=creds.account)
+
+                elif cmd == "/accounts":
+                    creds.list_accounts()
+
+                elif cmd == "/account":
+                    cmd_parts = arg.split(None, 1) if arg else []
+                    if not cmd_parts:
+                        _info(f"account: {creds.account or '(none)'}")
+                        creds.list_accounts()
+                    elif cmd_parts[0].lower() == "delete":
+                        if len(cmd_parts) < 2:
+                            _info("usage: /account delete <name>")
+                        else:
+                            target = cmd_parts[1].strip()
+                            try:
+                                resolved = resolve_account_name(target, load_accounts())
+                            except KeyError:
+                                resolved = None
+                            if resolved and resolved == creds.account:
+                                _cleanup()
+                            if creds.delete_account(target):
+                                session["conv_id"] = None; session["created"] = False
+                                if creds.account:
+                                    creds.ensure_org_id()
+                                    _status_bar(model, work_dir,
+                                                reasoning=enable_reasoning,
+                                                account=creds.account)
+                                else:
+                                    _warn("no active account — import cookies or use /account <name>")
+                    else:
+                        _cleanup()
+                        if creds.use_account(arg):
+                            if not creds.ensure_org_id():
+                                _warn("Could not resolve org_id for this account")
+                            session["conv_id"] = None; session["created"] = False
+                            _ok(f"account → {creds.account}")
+                            _status_bar(model, work_dir, reasoning=enable_reasoning,
+                                        account=creds.account)
+                        else:
+                            _info(f"still using: {creds.account or '(none)'}")
+
+                elif cmd == "/import-cookies":
+                    if not arg:
+                        _info("usage: /import-cookies <file>")
+                    else:
+                        _cleanup()
+                        if creds.import_cookies(os.path.expanduser(arg)):
+                            creds.list_accounts()
+                            if creds.load():
+                                creds.ensure_org_id()
+                                session["conv_id"] = None; session["created"] = False
+                                _status_bar(model, work_dir,
+                                            reasoning=enable_reasoning,
+                                            account=creds.account)
+                            else:
+                                _warn(creds.load_error or "imported, but no account selected")
+
+                elif cmd == "/settings":
+                    if not arg:
+                        _print_settings(load_settings(create=True))
+                    else:
+                        bits = arg.split(None, 1)
+                        key = bits[0]
+                        if len(bits) == 1:
+                            current = load_settings(create=True)
+                            if key not in DEFAULT_SETTINGS:
+                                _err(f"unknown setting: {key}. Valid: {', '.join(DEFAULT_SETTINGS)}")
+                            else:
+                                value = current.get(key)
+                                shown = json.dumps(value) if not isinstance(value, str) else value
+                                _info(f"{key} = {shown}")
+                        else:
+                            try:
+                                value = set_setting(key, bits[1])
+                            except (KeyError, ValueError) as exc:
+                                _err(str(exc))
+                            else:
+                                shown = json.dumps(value) if not isinstance(value, str) else value
+                                _ok(f"{key} = {shown}")
+                                if key == "stealth": stealth = bool(value)
+                                elif key == "auto_write": auto_write = bool(value)
+                                elif key == "reasoning":
+                                    enable_reasoning = bool(value)
+                                    _status_bar(model, work_dir,
+                                                reasoning=enable_reasoning,
+                                                account=creds.account)
+                                elif key in ("default_account", "default_model"):
+                                    _info("applies next time claudex starts")
 
                 elif cmd == "/cd":
                     if not arg:
@@ -1475,7 +1974,8 @@ def main():
                             work_dir = target
                             os.chdir(work_dir)
                             _ok(f"workdir → {cyan(work_dir)}")
-                            _status_bar(model, work_dir, reasoning=enable_reasoning)
+                            _status_bar(model, work_dir, reasoning=enable_reasoning,
+                                        account=creds.account)
 
                 elif cmd == "/ls":
                     target = os.path.expanduser(arg) if arg else work_dir
@@ -1500,7 +2000,7 @@ def main():
 
                 elif cmd == "/clear-session":
                     creds.clear()
-                    _warn("credentials wiped — re-run --auto-fetch to continue")
+                    _warn("credentials wiped — import cookies again or use /account after re-importing")
                     break
 
                 elif cmd == "/file":

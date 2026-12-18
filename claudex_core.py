@@ -8,24 +8,43 @@ import threading
 import uuid
 
 import claude_ai_client as client
+from claudex_config import load_settings
 
 
 class ClaudexRuntime:
     """Own one workspace, session, model, and streaming agent connection."""
 
-    def __init__(self, work_dir: str | None = None, model: str = "sonnet"):
+    def __init__(self, work_dir: str | None = None, model: str = "sonnet",
+                 account: str | None = None):
         self.work_dir = os.path.abspath(work_dir or os.getcwd())
         self.model = client.resolve_model(model)
         self.credentials = client.CredentialManager()
+        self.account = account
         self.session = {"conv_id": None, "created": False}
         self._lock = threading.Lock()
 
     def authenticate(self, auto_fetch: bool = False) -> bool:
-        if auto_fetch:
-            return self.credentials.auto_fetch()
-        if self.credentials.load():
+        if self.credentials.load(account=self.account):
+            if not self.credentials.ensure_org_id():
+                raise RuntimeError(
+                    "Account is missing org_id and it could not be resolved. "
+                    "Re-import cookies containing lastActiveOrg."
+                )
             return self.credentials.is_valid()
-        return self.credentials.auto_fetch()
+        if self.credentials.load_error:
+            raise RuntimeError(self.credentials.load_error)
+        settings = load_settings()
+        if auto_fetch or settings.get("auto_fetch_browser"):
+            if self.credentials.auto_fetch(account=self.account):
+                if not self.credentials.ensure_org_id():
+                    raise RuntimeError("Could not resolve org_id for this account.")
+                return self.credentials.is_valid()
+            return False
+        raise RuntimeError(
+            "No saved Claude session. Import cookies with "
+            "`python claude_ai_client.py --import-cookies FILE`, then select an "
+            "account with --account NAME (or set auto_fetch_browser=true)."
+        )
 
     def set_workspace(self, path: str) -> str:
         target = os.path.abspath(os.path.expanduser(path))

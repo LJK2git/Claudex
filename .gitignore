@@ -1,6 +1,12 @@
 # ── Credentials (NEVER commit these) ─────────────────────
 claude_session.json
 claude_profile/
+claude_accounts.json
+claudex_accounts.json
+claudex_settings.json
+accounts.json
+settings.json
+cookies.txt
 
 # ── Runtime output ────────────────────────────────────────
 last_response.txt

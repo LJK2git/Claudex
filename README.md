@@ -130,21 +130,55 @@ When the official `claude` executable is installed, `claudex` and
 Claude Code as the frontend. Without it, they preserve the native Claudex CLI
 fallback. Project instructions can be placed in `CLAUDEX.md`.
 
-### Step 1 — Extract Credentials (one-time)
+### Settings
 
-**Option A — Auto-Fetch (recommended)**
+Settings live at `~/.config/claudex/settings.json` (`%APPDATA%\claudex\settings.json` on Windows).
+Cookie/account data lives at `~/.local/share/claudex/accounts.json`
+(`%LOCALAPPDATA%\claudex\accounts.json` on Windows) — never inside the repo.
 
-Launches your real Chrome, you log in, then credentials are extracted automatically via CDP:
+| Setting | Default | Description |
+|---|---|---|
+| `auto_fetch_browser` | `false` | launch Chrome + CDP to grab cookies when no session is saved |
+| `default_account` | `null` | account used when `--account` is not passed |
+| `default_model` | `"sonnet"` | model used when `--model` is not passed |
+| `stealth` | `true` | delete the test conversation from history on exit |
+| `auto_write` | `true` | write code blocks Claude returns to disk automatically |
+| `reasoning` | `false` | enable extended thinking by default |
+
+```bash
+python claude_ai_client.py --settings                       # show settings + paths
+python claude_ai_client.py --set auto_fetch_browser=false   # change a setting
+```
+
+Inside the CLI: `/settings [key value]`, `/accounts`, `/account NAME`, `/import-cookies FILE`.
+
+### Step 1 — Add Cookies / Credentials (one-time)
+
+**Option A — Import a cookie file (recommended)**
+
+Accepts `Name "sessionKey=...; lastActiveOrg=...; ..."` records, one per line
+or comma-separated:
+
+```bash
+python claude_ai_client.py --import-cookies cookies.txt
+python claude_ai_client.py --accounts          # list names, org, default
+python claude_ai_client.py --account Work      # use Work (and remember it)
+python claude_ai_client.py --delete-account Work
+```
+
+**Option B — Auto-Fetch from Chrome (opt-in)**
+
+`auto_fetch_browser` is **off by default** — claudex will not launch Chrome on its own.
+Enable it in settings or run it once explicitly:
 
 ```bash
 python claude_ai_client.py --auto-fetch
+# or: python claude_ai_client.py --set auto_fetch_browser=true
 ```
 
-1. Chrome opens → log into Claude.ai
-2. Open any chat and send a message
-3. Press ENTER in terminal → credentials extracted and saved
+Launches your real Chrome, you log in, then credentials are extracted via CDP.
 
-**Option B — Manual Input**
+**Option C — Manual Input**
 
 For users who want to paste credentials directly from DevTools:
 
@@ -426,7 +460,13 @@ python claude_ai_client.py --jailbreak prompt_file.txt
 ```bash
 python claude_ai_client.py [options]
 
-  --auto-fetch          Extract credentials via Chrome + CDP (one-time)
+  --auto-fetch          One-off: launch Chrome + CDP to grab cookies (also a setting)
+  --import-cookies FILE Import accounts from: Name "sessionKey=...; ..."
+  --accounts            List saved cookie accounts
+  --account NAME        Use this saved account (remember as default)
+  --delete-account NAME Delete a saved account
+  --settings            Show settings and file locations
+  --set KEY=VALUE       Change a setting (e.g. auto_fetch_browser=false)
   --manual              Manual credential input from DevTools
   --login               Open real Chrome to log in and save profile
   --prompt TEXT         Send a single prompt and exit
@@ -470,18 +510,24 @@ claudex --edit
 ```
 claudex/
 ├── claude_ai_client.py    # Main client — auth, streaming, REPL, UI
+├── claudex_config.py      # Settings + multi-account cookie storage (outside repo)
+├── claudex_core.py        # Shared runtime for CLI and gateway
+├── claudex_gateway.py     # Anthropic-compatible local gateway
+├── claudex_launcher.py    # Claude Code frontend launcher
 ├── local_context.py       # File/folder reading, context injection, edit helpers
+├── cli_ui.py              # Terminal input/completion helpers
 ├── requirements.txt       # Python dependencies
 ├── .gitignore             # Excludes credentials and session data
 └── README.md              # This file
 ```
 
-### Generated at Runtime (git-ignored)
+### Stored on the machine (outside the repo, git-ignored)
 
 | File / Directory | Location | Contents | Sensitive |
 |---|---|---|---|
-| `claude_session.json` | `%APPDATA%/claude_re/` (Win) or `~/.config/claude_re/` (Mac/Linux) | Session key, org ID, cookies | ✅ YES |
-| `claude_profile/` | Project directory | Chrome browser profile | ✅ YES |
+| `settings.json` | `~/.config/claudex/` (Win: `%APPDATA%\claudex\`) | Settings | No |
+| `accounts.json` | `~/.local/share/claudex/` (Win: `%LOCALAPPDATA%\claudex\`) | Account cookies, session keys, org IDs | ✅ YES |
+| `chrome_profile/` | `~/.local/share/claudex/` (Win: `%LOCALAPPDATA%\claudex\`) | Chrome profile used by opt-in auto-fetch | ✅ YES |
 | `last_response.txt` | Project directory | Last AI response cache | No |
 | `batch_results.json` | Project directory | Batch mode output | No |
 
@@ -493,11 +539,12 @@ claudex/
 claude_ai_client.py
 ├── UI Layer              — Banner, colors, spinner, status bar, response frame
 ├── Timezone Detector     — Auto-detects IANA timezone (stdlib + registry + /etc/timezone)
-├── CredentialManager     — Load/save/extract/clear session credentials
-│   ├── auto_fetch()      — Real Chrome + secure CDP extraction
+├── CredentialManager     — Multi-account load/save/import/clear credentials
+│   ├── import_cookies()  — Import Name "cookie" files into accounts.json
+│   ├── auto_fetch()      — Opt-in real Chrome + secure CDP extraction
 │   ├── manual_input()    — Manual DevTools input
-│   ├── clear()           — Wipe credentials from disk + memory
-│   └── load()/save()     — Stored outside repo (%APPDATA%/claude_re/)
+│   ├── clear()           — Wipe accounts from disk + memory
+│   └── load()/save()     — Stored outside repo (~/.local/share/claudex/)
 ├── Payload Builder       — Fresh UUIDs + dynamic timezone per request
 ├── HTTP Engine           — curl_cffi with Chrome TLS impersonation
 ├── SSE Stream Parser     — Real-time content_block_delta extraction
@@ -520,8 +567,9 @@ local_context.py
 
 ### Credential Storage
 
-- Session file is stored **outside the repository** (`%APPDATA%\claude_re\` on Windows, `~/.config/claude_re/` on Linux/Mac)
-- File permissions restricted to owner-only (`chmod 600` on Unix)
+- Account/cookie data is stored **outside the repository** (`%LOCALAPPDATA%\claudex\` on Windows, `~/.local/share/claudex/` on Linux/Mac) with `0600` file permissions
+- Settings live in `~/.config/claudex/settings.json` (`%APPDATA%\claudex\settings.json` on Windows)
+- `auto_fetch_browser` defaults to `false`, so Chrome is never launched unless you enable it or pass `--auto-fetch`
 - `.gitignore` blocks all sensitive files
 - Use `--clear-session` or `/clear-session` to wipe credentials at any time
 
@@ -541,7 +589,7 @@ local_context.py
 
 ## ⚠️ Security Warnings
 
-> 🔴 **The `claude_session.json` file contains your full session key and cookies. Anyone with this file can impersonate your Claude.ai account.**
+> 🔴 **The `accounts.json` file contains your full session keys and cookies. Anyone with this file can impersonate your Claude.ai accounts.**
 >
 > Never share, upload, or commit it. Run `--clear-session` to wipe it when you're done.
 

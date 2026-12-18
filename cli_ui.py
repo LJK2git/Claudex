@@ -33,6 +33,10 @@ SLASH_COMMANDS = [
     ("config",      "Show session config"),
     ("doctor",      "Check credentials and HTTP client"),
     ("clear-session", "Wipe saved claude.ai credentials"),
+    ("account",     "Show / switch saved account"),
+    ("accounts",    "List saved cookie accounts"),
+    ("import-cookies", "Import cookie file"),
+    ("settings",    "Show / change settings"),
     ("exit",        "Quit"),
 ]
 
@@ -151,10 +155,8 @@ class AtPathCompleter(Completer):
 
 
 def _history_path() -> str:
-    if sys.platform == "win32":
-        root = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "claude_re")
-    else:
-        root = os.path.expanduser("~/.config/claude_re")
+    from claudex_config import config_dir
+    root = config_dir()
     os.makedirs(root, exist_ok=True)
     return os.path.join(root, "input_history")
 

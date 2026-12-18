@@ -183,10 +183,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
         return
 
 
-def create_server(host="127.0.0.1", port=0, work_dir=None):
-    runtime = ClaudexRuntime(work_dir=work_dir)
+def create_server(host="127.0.0.1", port=0, work_dir=None, account=None):
+    runtime = ClaudexRuntime(work_dir=work_dir, account=account)
     if not runtime.authenticate():
-        raise RuntimeError("No saved Claude session. Run claudex first to authenticate.")
+        raise RuntimeError("Claude authentication failed. Re-import cookies for the account.")
     GatewayHandler.runtime = runtime
     return ThreadingHTTPServer((host, port), GatewayHandler)
 
@@ -196,8 +196,10 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--cwd", default=os.getcwd())
+    parser.add_argument("--account", default=os.environ.get("CLAUDEX_ACCOUNT"),
+                        help="saved Claudex account to use")
     args = parser.parse_args()
-    server = create_server(args.host, args.port, args.cwd)
+    server = create_server(args.host, args.port, args.cwd, account=args.account)
     print(f"Claudex Gateway listening on http://{args.host}:{server.server_port}")
     try:
         server.serve_forever()
