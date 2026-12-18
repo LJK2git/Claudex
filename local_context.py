@@ -24,6 +24,8 @@ import fnmatch
 import os
 import re
 import shutil
+import tempfile
+import zipfile
 from pathlib import Path
 
 # ═══════════════════════════════════════════════════════════
@@ -86,6 +88,8 @@ MAX_FOLDER_FILES = 60
 MAX_SEARCH_RESULTS = 50
 MAX_GLOB_RESULTS = 200
 MAX_IMAGE_BYTES = 8_000_000  # 8 MB per image (claude.ai typical cap)
+MAX_ARCHIVE_FILE_BYTES = 50_000_000   # per-file limit when zipping a project
+MAX_ARCHIVE_TOTAL_BYTES = 200_000_000 # total uncompressed zip size cap
 
 
 # ═══════════════════════════════════════════════════════════
@@ -526,6 +530,78 @@ def read_folder(path: str, base_dir: str = ".", extensions: set = None,
                 ))
                 return collected
     return collected
+
+
+def create_project_zip(work_dir: str) -> dict:
+    """Create a zip archive of a project folder for claude.ai code execution.
+
+    Returns {"ok", "path", "name", "file_count", "total_bytes", "skipped", "error"}.
+    Ignored directories/files and symlinks escaping the project are skipped.
+    """
+    root = os.path.realpath(work_dir)
+    if not os.path.isdir(root):
+        return {
+            "ok": False, "path": None, "name": None, "file_count": 0,
+            "total_bytes": 0, "skipped": [], "error": f"Not a directory: {work_dir}",
+        }
+    base_name = os.path.basename(root.rstrip(os.sep)) or "project"
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", base_name).strip("-") or "project"
+    zip_name = f"{safe_name}.zip"
+    fd, archive_path = tempfile.mkstemp(prefix=f"claudex-{safe_name}-", suffix=".zip")
+    os.close(fd)
+    file_count = 0
+    total_bytes = 0
+    skipped = []
+    try:
+        with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for cur, dirs, names in os.walk(root):
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if d not in IGNORE_DIRS and not d.endswith(".egg-info")
+                )
+                for fname in sorted(names):
+                    if fname in IGNORE_FILES:
+                        continue
+                    fpath = os.path.join(cur, fname)
+                    target = os.path.realpath(fpath)
+                    try:
+                        if os.path.commonpath([root, target]) != root:
+                            skipped.append({
+                                "relpath": os.path.relpath(fpath, root).replace(os.sep, "/"),
+                                "reason": "outside project",
+                            })
+                            continue
+                    except ValueError:
+                        continue
+                    if not os.path.isfile(target):
+                        continue
+                    arcname = os.path.relpath(fpath, root).replace(os.sep, "/")
+                    size = os.path.getsize(target)
+                    if size > MAX_ARCHIVE_FILE_BYTES:
+                        skipped.append({"relpath": arcname, "reason": "too large"})
+                        continue
+                    if total_bytes + size > MAX_ARCHIVE_TOTAL_BYTES:
+                        skipped.append({"relpath": arcname, "reason": "archive size limit reached"})
+                        continue
+                    zf.write(target, arcname)
+                    file_count += 1
+                    total_bytes += size
+        if file_count == 0:
+            raise ValueError("no files to include")
+    except Exception as exc:
+        try:
+            os.unlink(archive_path)
+        except OSError:
+            pass
+        return {
+            "ok": False, "path": None, "name": zip_name, "file_count": 0,
+            "total_bytes": 0, "skipped": skipped, "error": str(exc),
+        }
+    return {
+        "ok": True, "path": archive_path, "name": zip_name,
+        "file_count": file_count, "total_bytes": total_bytes,
+        "skipped": skipped, "error": None,
+    }
 
 
 def build_context_block(files: list, label: str = "") -> str:

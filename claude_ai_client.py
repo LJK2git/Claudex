@@ -31,7 +31,7 @@ from local_context import (
     glob_files, format_glob_results,
     search_files, format_search_results,
     delete_file, move_file,
-    read_folder, build_context_block,
+    read_folder, build_context_block, create_project_zip,
     parse_at_mentions, extract_code_blocks, write_files,
     format_file_summary, load_claude_md, describe_image, is_image_path,
 )
@@ -54,9 +54,11 @@ from claudex_config import (
 
 try:
     from curl_cffi import requests as cffi_requests
+    from curl_cffi import CurlMime
     HAS_CFFI = True
 except ImportError:
     HAS_CFFI = False
+    CurlMime = None
 
 try:
     import requests as std_requests
@@ -187,6 +189,26 @@ Rules:
 - Include the full updated file, not a diff or snippet.
 - Use paths relative to the project root.
 - Do not include unchanged files.
+- Do not wrap files in markdown fences or return explanations unless the user asks a question.
+- If the request does not need file changes, answer briefly with no <file> blocks.
+"""
+
+PROJECT_ZIP_SYSTEM_PROMPT = """\
+You are a coding assistant editing the user's project.
+The complete project is attached as `{zip_name}` in your code execution sandbox at `{zip_path}`. Use code execution to unzip it and read whatever files you need. Do not ask to inspect paths outside the project.
+
+Read the user's request and update the project files.
+Return ONLY the files you created or changed. For each file use exactly:
+
+<file path="relative/path/to/file.ext">
+complete updated file contents
+</file>
+
+Rules:
+- Include the full updated file, not a diff or snippet.
+- Use paths relative to the project root (the root of the zip).
+- Do not include unchanged files.
+- Do not return a zip archive; return only changed files as <file> blocks.
 - Do not wrap files in markdown fences or return explanations unless the user asks a question.
 - If the request does not need file changes, answer briefly with no <file> blocks.
 """
@@ -916,50 +938,76 @@ def _build_payload(prompt, model, attachments=None, files=None,
     return p
 
 
-def _upload_attachment(creds, path):
-    """Upload a local file (image or document) via claude.ai convert_document."""
-    info = describe_image(path, base_dir="/") if is_image_path(path) else None
-    mime = info["mime"] if info and info.get("ok") else None
-    if mime is None:
-        ext = os.path.splitext(path)[1].lower()
-        mime = {
-            ".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/markdown",
-            ".csv": "text/csv", ".json": "application/json",
-        }.get(ext, "application/octet-stream")
-    url = f"{URL_BASE}/api/convert_document"
+def _guess_upload_mime(path):
+    if is_image_path(path):
+        info = describe_image(path, base_dir="/")
+        if info and info.get("ok") and info.get("mime"):
+            return info["mime"]
+    ext = os.path.splitext(path)[1].lower()
+    return {
+        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+        ".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/markdown",
+        ".csv": "text/csv", ".json": "application/json", ".zip": "application/zip",
+    }.get(ext, "application/octet-stream")
+
+
+def _post_multipart_file(creds, url, path, timeout=60):
+    """POST a file as multipart/form-data using the available HTTP client."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        return None, str(exc)
+    fname = os.path.basename(path)
+    mime = _guess_upload_mime(path)
     headers = {
         "User-Agent": UA,
         "Referer": "https://claude.ai/",
         "Origin": "https://claude.ai",
         "Cookie": creds.cookie_header(),
     }
-    fname = os.path.basename(path)
     try:
-        with open(path, "rb") as fh:
-            files = {"file": (fname, fh, mime)}
-            data  = {"orgUuid": creds.org_id}
-            if HAS_CFFI:
-                resp = cffi_requests.post(
-                    url, headers=headers, files=files, data=data,
-                    impersonate="chrome", timeout=60,
-                )
-            else:
-                resp = std_requests.post(url, headers=headers, files=files, data=data, timeout=60)
-        if resp.status_code not in (200, 201):
-            return None, f"Upload failed HTTP {resp.status_code}: {resp.text[:200]}"
-        try:
-            body = resp.json()
-        except Exception:
-            return None, f"Upload returned non-JSON: {resp.text[:200]}"
-        if isinstance(body, dict) and body.get("error"):
-            return None, str(body.get("error") or body)
-        return body, None
+        if HAS_CFFI:
+            multipart = CurlMime()
+            multipart.addpart("file", filename=fname, content_type=mime, data=data)
+            resp = cffi_requests.post(url, headers=headers, multipart=multipart,
+                                      impersonate="chrome", timeout=timeout)
+        elif std_requests:
+            resp = std_requests.post(
+                url, headers=headers,
+                files={"file": (fname, data, mime)}, timeout=timeout,
+            )
+        else:
+            return None, "No HTTP client available"
     except Exception as exc:
         return None, str(exc)
+    if resp.status_code not in (200, 201):
+        return None, f"Upload failed HTTP {resp.status_code}: {resp.text[:200]}"
+    try:
+        body = resp.json()
+    except Exception:
+        return None, f"Upload returned non-JSON: {resp.text[:200]}"
+    if isinstance(body, dict) and body.get("error"):
+        return None, str(body.get("error") or body)
+    return body, None
+
+
+def _upload_attachment(creds, path):
+    """Upload an attachment via claude.ai's direct upload endpoint."""
+    url = f"{URL_BASE}/api/{creds.org_id}/upload"
+    return _post_multipart_file(creds, url, path, timeout=60)
+
+
+def _upload_to_code_execution(creds, conv_id, path):
+    """Upload a file into a conversation's code execution sandbox."""
+    url = (f"{URL_BASE}/api/organizations/{creds.org_id}"
+           f"/conversations/{conv_id}/wiggle/upload-file")
+    return _post_multipart_file(creds, url, path, timeout=120)
 
 
 def _upload_images(creds, paths):
-    attachments, files, errors = [], [], []
+    files, errors = [], []
     for i, path in enumerate(paths, 1):
         _tool_line("Image", f"#{i} {os.path.basename(path)}")
         body, err = _upload_attachment(creds, path)
@@ -967,18 +1015,31 @@ def _upload_images(creds, paths):
             errors.append(f"[Image #{i}] {err}")
             _err(err)
             continue
-        if isinstance(body, dict):
-            attachments.append(body)
-            fuuid = body.get("file_uuid") or body.get("uuid") or body.get("id")
-            if fuuid:
-                files.append({
-                    "file_uuid": fuuid,
-                    "file_name": body.get("file_name") or os.path.basename(path),
-                })
+        fuuid = body.get("file_uuid") or body.get("uuid") or body.get("id") if isinstance(body, dict) else None
+        if fuuid:
+            files.append(fuuid)
             _ok(f"attached [Image #{i}] {os.path.basename(path)}")
         else:
             errors.append(f"[Image #{i}] unexpected response")
-    return attachments, files, errors
+    return [], files, errors
+
+
+def _upload_images_to_code_execution(creds, conv_id, paths):
+    files, errors = [], []
+    for i, path in enumerate(paths, 1):
+        _tool_line("Image", f"#{i} {os.path.basename(path)}")
+        body, err = _upload_to_code_execution(creds, conv_id, path)
+        if err:
+            errors.append(f"[Image #{i}] {err}")
+            _err(err)
+            continue
+        fuuid = body.get("file_uuid") or body.get("uuid") or body.get("id") if isinstance(body, dict) else None
+        if fuuid:
+            files.append(fuuid)
+            _ok(f"attached [Image #{i}] {os.path.basename(path)}")
+        else:
+            errors.append(f"[Image #{i}] unexpected response")
+    return files, errors
 
 
 class _ToolHider:
@@ -1511,47 +1572,110 @@ def _write_project_changes(response: str, work_dir: str,
     return written
 
 
+def _ensure_conversation(creds, model, session_state):
+    existing = session_state.get("conv_id")
+    if existing:
+        return existing, None
+    conv_id = str(uuid.uuid4())
+    if not _create_conversation(creds, conv_id, model):
+        return None, "Failed to create conversation"
+    session_state["conv_id"] = conv_id
+    session_state["created"] = True
+    return conv_id, None
+
+
 def run_project(creds, user_message, model, session_state, work_dir,
                 auto_mode=False, enable_reasoning=False, effort="high",
                 image_paths=None):
-    """Single-round project edit: send folder, write returned files."""
+    """Single-round project edit: upload project zip (or text), write changed files."""
     _action("◆", f"loading project {cyan(os.path.basename(work_dir) or work_dir)}...")
-    project_files = read_folder(".", base_dir=work_dir)
-    outside = [
-        f for f in project_files
-        if f.get("path") and not _path_within(work_dir, f["path"])
-    ]
-    if outside:
-        _warn(f"skipped {len(outside)} path(s) pointing outside project: "
-              f"{outside[0].get('relpath') or outside[0].get('path')}")
-        project_files = [
-            f for f in project_files
-            if not f.get("path") or _path_within(work_dir, f["path"])
-        ]
-    ok_files = [f for f in project_files if f.get("ok") and not f.get("error")]
-    errors = [
-        f for f in project_files
-        if f.get("error") and f.get("error") != "truncated"
-    ]
-    if ok_files:
-        context_block = build_context_block(ok_files)
-        _info(f"loaded {len(ok_files)} file(s) as context")
-    else:
-        context_block = "(The project directory is empty or contains no text files.)"
-        _info("no text files found in project directory")
-    if errors:
-        _warn(f"{len(errors)} file(s) skipped: {errors[0]['relpath']}: {errors[0]['error']}")
-
-    full_prompt = (
-        f"{PROJECT_SYSTEM_PROMPT}\n\n{context_block}\n\n"
-        f"User request: {user_message}"
-    )
-
+    settings = load_settings()
+    use_zip = bool(settings.get("project_zip", True))
     attachments, files_for_api = [], []
-    if image_paths:
-        attachments, files_for_api, img_errors = _upload_images(creds, image_paths)
-        for e in img_errors:
-            _err(e)
+    full_prompt = None
+
+    if use_zip:
+        zip_info = create_project_zip(work_dir)
+        skipped = zip_info.get("skipped") or []
+        if skipped:
+            _warn(f"skipped {len(skipped)} entry(s) from zip: "
+                  f"{skipped[0]['relpath']} ({skipped[0]['reason']})")
+        if zip_info.get("ok"):
+            archive_path = zip_info["path"]
+            try:
+                conv_id, err = _ensure_conversation(creds, model, session_state)
+                if err:
+                    _err(err)
+                    return
+                upload, err = _upload_to_code_execution(creds, conv_id, archive_path)
+            finally:
+                try:
+                    os.unlink(archive_path)
+                except OSError:
+                    pass
+            if err or not isinstance(upload, dict):
+                _warn(f"project zip upload failed ({err or 'unexpected response'}); "
+                      "falling back to inline text context")
+            else:
+                fuuid = (upload.get("file_uuid") or upload.get("uuid")
+                         or upload.get("id"))
+                if fuuid:
+                    files_for_api.append(fuuid)
+                zip_name = upload.get("file_name") or zip_info["name"]
+                zip_path = (upload.get("path") or upload.get("sanitized_name")
+                            or f"/mnt/user-data/uploads/{zip_name}")
+                if image_paths:
+                    img_files, img_errors = _upload_images_to_code_execution(
+                        creds, conv_id, image_paths)
+                    files_for_api.extend(img_files)
+                    for e in img_errors:
+                        _err(e)
+                full_prompt = (
+                    f"{PROJECT_ZIP_SYSTEM_PROMPT.format(zip_name=zip_name, zip_path=zip_path)}"
+                    f"\n\nUser request: {user_message}"
+                )
+                _ok(f"uploaded project zip: {zip_info['file_count']} file(s), "
+                    f"{zip_info['total_bytes']:,} bytes")
+        else:
+            _warn(f"could not zip project ({zip_info.get('error')}); "
+                  "using inline text context")
+
+    if full_prompt is None:
+        project_files = read_folder(".", base_dir=work_dir)
+        outside = [
+            f for f in project_files
+            if f.get("path") and not _path_within(work_dir, f["path"])
+        ]
+        if outside:
+            _warn(f"skipped {len(outside)} path(s) pointing outside project: "
+                  f"{outside[0].get('relpath') or outside[0].get('path')}")
+            project_files = [
+                f for f in project_files
+                if not f.get("path") or _path_within(work_dir, f["path"])
+            ]
+        ok_files = [f for f in project_files if f.get("ok") and not f.get("error")]
+        errors = [
+            f for f in project_files
+            if f.get("error") and f.get("error") != "truncated"
+        ]
+        if ok_files:
+            context_block = build_context_block(ok_files)
+            _info(f"loaded {len(ok_files)} file(s) as context")
+        else:
+            context_block = "(The project directory is empty or contains no text files.)"
+            _info("no text files found in project directory")
+        if errors:
+            _warn(f"{len(errors)} file(s) skipped: {errors[0]['relpath']}: {errors[0]['error']}")
+
+        full_prompt = (
+            f"{PROJECT_SYSTEM_PROMPT}\n\n{context_block}\n\n"
+            f"User request: {user_message}"
+        )
+        if image_paths:
+            attachments, img_files, img_errors = _upload_images(creds, image_paths)
+            files_for_api.extend(img_files)
+            for e in img_errors:
+                _err(e)
 
     spinner = Spinner("claudex is editing the project")
     spinner.start()

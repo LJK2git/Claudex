@@ -11,7 +11,7 @@
 
 **Project-folder context · Scoped file write-back · claude.ai — no API key required**
 
-A reverse-engineered CLI client for Claude.ai that sends your local project files to Claude in the conversation. Run it from a project folder, and Claudex snapshots the project, asks Claude for changes, and writes only the changed files Claude returns back into that folder — with per-file confirmation by default.
+A reverse-engineered CLI client for Claude.ai that sends your local project to Claude in the conversation. Run it from a project folder, and Claudex uploads the project as a zip archive, asks Claude for changes, and writes only the changed files Claude returns back into that folder — with per-file confirmation by default.
 
 > ⚠️ **Disclaimer:** This project is strictly for educational and security research purposes. It demonstrates reverse engineering techniques applied to a public-facing AI service. No API key required — uses browser session replay. Use responsibly.
 
@@ -62,7 +62,7 @@ On top of that, it adds a **local file context layer**: load files and folders i
 | **Streaming** | Incremental response streaming via SSE |
 | **Local File Context** | Read single files or entire folder trees into Claude's context |
 | **@mention Syntax** | Type `@src/main.py` in an interactive prompt to inject that file inline |
-| **Project Mode** | Sends a whole project folder, gets only changed files back, writes them into the project |
+| **Project Mode** | Uploads a whole project folder as a zip archive, gets only changed files back, writes them into the project |
 | **Token-Lean Prompt** | Project mode skips tool schemas, shell access and machine-wide context |
 | **Scoped Writes** | Project writes only accept relative paths inside the project directory |
 | **Write Confirmation** | Per-file `y/N` prompt before anything touches disk (unless auto mode) |
@@ -121,9 +121,10 @@ cd ~/code/my-project
 python /path/to/Claudex/claude_ai_client.py
 ```
 
-It starts in **project mode** (`project_mode: true`): every prompt sends the
-current project folder to Claude, and the files Claude returns are written back
-into that folder. No tools or shell commands are involved.
+It starts in **project mode** (`project_mode: true`): every prompt uploads the
+current project folder to Claude as a zip archive, and the files Claude returns
+are written back into that folder. If zip upload is unavailable, it falls back
+to sending the project as inline text.
 
 Optional Windows batch helpers are included: `claudex.bat` / `claudex-cli.bat`
 run `claudex_launcher.py`, and `claudex-gateway.bat` runs the local gateway.
@@ -151,6 +152,7 @@ Cookie/account data lives at `~/.local/share/claudex/accounts.json`
 | `stealth` | `false` | opt in to deleting conversations created by Claudex (after project prompts and on exit) |
 | `auto_mode` | `false` | **manual** by default: ask before writes; `true` = auto |
 | `project_mode` | `true` | send whole project folder and write only the changed files Claude returns |
+| `project_zip` | `true` | upload the project as a zip archive for code execution instead of inline text |
 | `reasoning` | `true` | enable extended thinking (`thinking_mode: auto`) in CLI + Claude Code |
 | `reasoning_effort` | `"high"` | thinking effort: `low`, `medium`, `high`, `max` (CLI + Claude Code) |
 | `request_timeout` | `600` | timeout in seconds for a claude.ai response (30–3600) |
@@ -163,7 +165,7 @@ python claude_ai_client.py --set project_mode=true          # ensure project mod
 
 Inside the CLI: `/settings [key value]`, `/accounts`, `/account NAME`, `/account delete NAME`, `/import-cookies FILE`.
 `/settings` saves changes to `settings.json`; changing `stealth`, `auto_mode`,
-`project_mode`, `reasoning`, or `reasoning_effort` takes effect immediately.
+`project_mode`, `project_zip`, `reasoning`, or `reasoning_effort` takes effect immediately.
 Changing `default_account` or `default_model` applies on the next start.
 Session-only toggles (not saved): `/project on|off`, `/auto [on|off]`, `/manual`,
 `/thinking on|off`, `/reasoning on|off`, and `/effort low|medium|high|max`.
@@ -333,10 +335,10 @@ These are the slash commands implemented by the native CLI:
 
 ## 📦 Project Mode (default)
 
-Project mode is the intended workflow: talk to Claude about your project, send
-the whole project folder, and write the updated files Claude returns back into
-that folder. Claude does not get tools, shell access, or access to the rest of
-your machine.
+Project mode is the intended workflow: talk to Claude about your project, upload
+the whole project folder as a zip archive, and write the updated files Claude
+returns back into that folder. Claude uses code execution to unzip and inspect
+the project, then returns only changed files.
 
 ```bash
 cd ~/code/my-project
@@ -345,10 +347,12 @@ python /path/to/Claudex/claude_ai_client.py
 
 ### How it works
 
-1. Claudex snapshots the current working directory with `read_folder()`.
-   Ignored directories (`node_modules/`, `.git/`, `venv/`, `dist/`, `build/`, …),
-   binary files, and symlinks that point outside the project are skipped.
-2. The snapshot, a short edit-focused prompt, and your request are sent to
+1. Claudex zips the current working directory. Ignored directories
+   (`node_modules/`, `.git/`, `venv/`, `dist/`, `build/`, …), ignored files, and
+   symlinks that point outside the project are skipped.
+2. The zip is uploaded into the conversation's code execution sandbox (requires
+   Claude's **Code execution and file creation** capability, enabled by default
+   on most plans). A short edit-focused prompt and your request are sent to
    Claude. Legacy tool XML, shell instructions, and machine-wide context are
    not included.
 3. Claude returns **only changed files**, using full-file blocks:
@@ -363,6 +367,10 @@ python /path/to/Claudex/claude_ai_client.py
    it asks `Write <path>? [y/N]` for each file; with `/auto on` (or
    `auto_mode: true`) it writes without asking.
 
+If zipping or the sandbox upload fails, project mode automatically falls back to
+sending the project as inline text context. Disable zip upload with
+`--set project_zip=false` or `/settings project_zip off`.
+
 ### Project boundaries and limits
 
 - Writes only accept relative paths inside the project directory. `../`
@@ -373,8 +381,9 @@ python /path/to/Claudex/claude_ai_client.py
   confirmed per file in manual mode.
 - Each project prompt uses a fresh claude.ai conversation; when stealth is on,
   that conversation is cleaned up after the prompt (and on exit).
-- Limits: 600,000 bytes per file, 600,000 characters of context per prompt
-  (~150k tokens), and up to 60 text files per folder snapshot.
+- Zip mode includes up to 50 MB per file and 200 MB uncompressed per project.
+- Inline-text fallback limits: 600,000 bytes per file, 600,000 characters of
+  context per prompt (~150k tokens), and up to 60 text files per folder snapshot.
 - `/project off` switches back to the legacy agentic mode; `/project on`
   restores project mode.
 
@@ -444,7 +453,8 @@ the response, Claudex asks before writing each block unless auto mode is on:
 ```
 
 Auto mode in legacy mode can also run shell commands from Claude's response;
-manual mode asks before each command. Project mode never executes shell commands.
+manual mode asks before each command. Project mode never executes local shell
+commands — uploaded zip archives are unpacked only inside Claude's sandbox.
 
 ### /save
 
@@ -613,7 +623,7 @@ local_context.py
 
 - Manual mode (default) asks `Write <path>? [y/N]` for every file before writing
 - Project mode only writes relative paths inside the project directory; `../`, absolute paths, and symlink escapes are refused
-- Project mode never executes shell commands or tool calls from Claude's response
+- Project mode never executes local shell commands or tool calls from Claude's response; the uploaded zip is only unpacked inside Claude's code execution sandbox
 - Each write shows the target path and line count
 
 ---
