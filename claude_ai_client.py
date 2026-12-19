@@ -199,7 +199,7 @@ You are a coding assistant helping with a project.
 The project is attached as `{zip_name}` at `{zip_path}`. Work on it in the code execution sandbox:
 1. Unzip it into `/home/claude/project` (replace that folder if it already exists).
 2. Inspect and edit the files there with the available shell and file tools. Make the requested changes on disk.
-3. Before finishing, zip the edited project contents to `{result_path}` with the files at the archive root (for example `cd /home/claude/project && zip -qr {result_path} .`; use Python's zipfile if `zip` is unavailable).
+3. As soon as the edits are done - BEFORE any extra checks, cleanup, or explanation - create the result zip at `{result_path}` with the files at the archive root (for example `cd /home/claude/project && zip -qr {result_path} .`; use Python's zipfile if `zip` is unavailable). Re-create the zip after any later edit.
 4. Reply with a brief summary of what changed. Do not paste whole files in your reply.
 """
 
@@ -998,15 +998,15 @@ def _upload_to_code_execution(creds, conv_id, path):
 
 def _download_from_code_execution(creds, conv_id, path, timeout=120):
     """Download a file from a conversation's code execution sandbox."""
-    quoted = urllib.parse.quote(path, safe="")
-    url = (f"{URL_BASE}/api/organizations/{creds.org_id}"
-           f"/conversations/{conv_id}/wiggle/download-file?path={quoted}")
-    headers = {
-        "User-Agent": UA,
-        "Referer": "https://claude.ai/",
-        "Cookie": creds.cookie_header(),
-    }
     try:
+        quoted = urllib.parse.quote(path, safe="")
+        url = (f"{URL_BASE}/api/organizations/{creds.org_id}"
+               f"/conversations/{conv_id}/wiggle/download-file?path={quoted}")
+        headers = {
+            "User-Agent": UA,
+            "Referer": "https://claude.ai/",
+            "Cookie": creds.cookie_header(),
+        }
         if HAS_CFFI:
             resp = cffi_requests.get(url, headers=headers,
                                      impersonate="chrome", timeout=timeout)
@@ -1020,6 +1020,34 @@ def _download_from_code_execution(creds, conv_id, path, timeout=120):
         body = (resp.text or "")[:200] if hasattr(resp, "text") else ""
         return None, f"Download failed HTTP {resp.status_code}: {body}"
     return resp.content, None
+
+
+def _fetch_conversation(creds, conv_id, timeout=30):
+    """Fetch a conversation tree including tool calls and stop reasons."""
+    try:
+        url = (f"{URL_BASE}/api/organizations/{creds.org_id}"
+               f"/chat_conversations/{conv_id}"
+               "?tree=true&rendering_mode=messages&render_all_tools=true"
+               "&consistency=strong")
+        headers = {
+            "User-Agent": UA,
+            "Referer": "https://claude.ai/",
+            "Accept": "application/json",
+            "Cookie": creds.cookie_header(),
+        }
+        if HAS_CFFI:
+            resp = cffi_requests.get(url, headers=headers,
+                                     impersonate="chrome", timeout=timeout)
+        elif std_requests:
+            resp = std_requests.get(url, headers=headers, timeout=timeout)
+        else:
+            return None, "No HTTP client available"
+        if resp.status_code != 200:
+            body = (resp.text or "")[:200] if hasattr(resp, "text") else ""
+            return None, f"Conversation fetch failed HTTP {resp.status_code}: {body}"
+        return resp.json(), None
+    except Exception as exc:
+        return None, str(exc)
 
 
 def _upload_images(creds, paths):
@@ -1134,6 +1162,19 @@ def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
     raw_body = []
     sc       = [0]
     stream_error = [None]
+    session_state["stop_reason"] = None
+    session_state.pop("limit_reached", None)
+
+    def handle_metadata(obj):
+        t = obj.get("type")
+        if t == "message_delta":
+            sr = (obj.get("delta") or {}).get("stop_reason")
+            if sr:
+                session_state["stop_reason"] = sr
+        elif t == "message_limit":
+            ml = obj.get("message_limit") or {}
+            if ml.get("type") not in (None, "within_limit"):
+                session_state["limit_reached"] = ml
 
     def emit(txt):
         if silent or not txt:
@@ -1185,6 +1226,8 @@ def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
             t = obj.get("type", "")
             if t == "content_block_delta":
                 process_delta(obj.get("delta", {}))
+            elif t in ("message_delta", "message_limit"):
+                handle_metadata(obj)
             elif t == "error":
                 err = obj.get("error", {})
                 stream_error[0] = err.get("message") or str(err) or str(obj)
@@ -1213,6 +1256,8 @@ def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
             except: continue
             if obj.get("type") == "content_block_delta":
                 process_delta(obj.get("delta", {}))
+            elif obj.get("type") in ("message_delta", "message_limit"):
+                handle_metadata(obj)
 
     emit(hider.flush())
 
@@ -1553,7 +1598,8 @@ def _outside_project_files(staged_files: list, work_dir: str) -> list:
 
 
 def _apply_project_zip(data: bytes, work_dir: str,
-                       confirm: bool = False) -> list:
+                       confirm: bool = False,
+                       strip_wrapper: bool = True) -> list:
     """Apply changed/new files from a zip archive returned by the sandbox."""
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
@@ -1566,7 +1612,8 @@ def _apply_project_zip(data: bytes, work_dir: str,
         names = [i.filename.replace("\\", "/") for i in infos]
         prefix = ""
         tops = {n.split("/", 1)[0] for n in names if n}
-        if (len(tops) == 1 and names and all("/" in n for n in names)):
+        if (strip_wrapper and len(tops) == 1 and names
+                and all("/" in n for n in names)):
             only = next(iter(tops))
             if not os.path.exists(os.path.join(work_dir, only)):
                 prefix = only + "/"
@@ -1637,6 +1684,121 @@ def _apply_project_zip(data: bytes, work_dir: str,
         return written
 
 
+_SANDBOX_PROJECT_ROOT = "/home/claude/project"
+_SANDBOX_PROJECT_PATH_RE = re.compile(
+    r"/home/claude/project/([^\s\"'`;&|<>()\[\]{},:]+)")
+_RECOVERY_MAX_FILES = 150
+
+
+def _sandbox_candidate_paths(conversation) -> list:
+    """Find project-relative paths mentioned in sandbox tool calls."""
+    paths, seen = [], set()
+
+    def add(rel):
+        rel = (rel or "").replace("\\", "/").strip()
+        while rel.startswith("./"):
+            rel = rel[2:]
+        rel = rel.strip("/")
+        if not rel:
+            return
+        parts = rel.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            return
+        if parts[0] == "__MACOSX" or any(p in IGNORE_DIRS for p in parts[:-1]):
+            return
+        if parts[-1] in IGNORE_FILES or rel in seen:
+            return
+        seen.add(rel)
+        paths.append(rel)
+
+    def scan(text):
+        if not isinstance(text, str) or "/home/claude/project" not in text:
+            return
+        for match in _SANDBOX_PROJECT_PATH_RE.finditer(text):
+            add(match.group(1))
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if (key in ("path", "file_path", "filename", "file")
+                        and isinstance(value, str)):
+                    prefix = _SANDBOX_PROJECT_ROOT + "/"
+                    if value.startswith(prefix):
+                        add(value[len(prefix):])
+                walk(value)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item)
+        elif isinstance(obj, str):
+            scan(obj)
+
+    if not isinstance(conversation, dict):
+        return paths
+    for msg in conversation.get("chat_messages") or []:
+        content = msg.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    walk(block.get("input"))
+        elif isinstance(content, str):
+            scan(content)
+    return paths
+
+
+def _recover_project_from_sandbox(creds, conv_id, work_dir,
+                                  known_names=None, conversation=None,
+                                  confirm=False):
+    """Download changed files directly from /home/claude/project after zip failure.
+
+    Returns (written_paths, had_changed_files).
+    """
+    candidates = _sandbox_candidate_paths(conversation)
+    if known_names:
+        for name in known_names:
+            if name not in candidates:
+                candidates.append(name)
+            if len(candidates) >= _RECOVERY_MAX_FILES:
+                break
+    candidates = candidates[:_RECOVERY_MAX_FILES]
+    if not candidates:
+        return [], False
+    bio = io.BytesIO()
+    changed = 0
+    with zipfile.ZipFile(bio, "w", zipfile.ZIP_DEFLATED) as zf:
+        for rel in candidates:
+            dest = _safe_project_path(work_dir, rel)
+            if not dest:
+                continue
+            data, err = _download_from_code_execution(
+                creds, conv_id, f"{_SANDBOX_PROJECT_ROOT}/{rel}")
+            if err or data is None:
+                continue
+            if len(data) > MAX_ARCHIVE_FILE_BYTES:
+                continue
+            try:
+                with open(dest, "rb") as fh:
+                    if fh.read() == data:
+                        continue
+            except OSError:
+                pass
+            zf.writestr(rel, data)
+            changed += 1
+    if not changed:
+        return [], False
+    written = _apply_project_zip(
+        bio.getvalue(), work_dir, confirm=confirm, strip_wrapper=False)
+    return written, True
+
+
+def _conversation_usage_limit(conversation) -> bool:
+    if not isinstance(conversation, dict):
+        return False
+    for msg in reversed(conversation.get("chat_messages") or []):
+        if msg.get("sender") == "assistant" or msg.get("role") == "assistant":
+            return msg.get("stop_reason") == "usage_limit"
+    return False
+
+
 def _write_project_changes(response: str, work_dir: str,
                            confirm: bool = False) -> list:
     """Write <file path="..."> blocks from a project-mode response."""
@@ -1695,9 +1857,11 @@ def run_project(creds, user_message, model, session_state, work_dir,
     attachments, files_for_api = [], []
     full_prompt = None
     result_zip_path = None
+    project_file_names = []
 
     if use_zip:
         zip_info = create_project_zip(work_dir)
+        project_file_names = zip_info.get("names") or []
         skipped = zip_info.get("skipped") or []
         if skipped:
             _warn(f"skipped {len(skipped)} entry(s) from zip: "
@@ -1797,9 +1961,23 @@ def run_project(creds, user_message, model, session_state, work_dir,
     if not response:
         return
 
+    usage_limited = (
+        session_state.get("stop_reason") == "usage_limit"
+        or bool(session_state.get("limit_reached"))
+    )
+    if usage_limited:
+        _warn("Claude stopped early: usage limit reached")
+
     if result_zip_path:
         archive, dl_err = _download_from_code_execution(
             creds, session_state["conv_id"], result_zip_path)
+        if not dl_err and archive:
+            try:
+                valid_zip = zipfile.is_zipfile(io.BytesIO(archive))
+            except OSError:
+                valid_zip = False
+            if not valid_zip:
+                dl_err = "downloaded file is not a valid zip"
         if not dl_err and archive:
             written = _apply_project_zip(
                 archive, work_dir, confirm=not auto_mode)
@@ -1812,6 +1990,26 @@ def run_project(creds, user_message, model, session_state, work_dir,
             return
         _warn(f"could not download edited project zip "
               f"({dl_err or 'empty archive'})")
+        conversation, conv_err = _fetch_conversation(
+            creds, session_state["conv_id"])
+        if _conversation_usage_limit(conversation):
+            usage_limited = True
+        if usage_limited:
+            _warn("Claude hit a usage limit before it finished - "
+                  "recovering edited files directly from the sandbox")
+        recovered, had_changes = _recover_project_from_sandbox(
+            creds, session_state["conv_id"], work_dir,
+            known_names=project_file_names, conversation=conversation,
+            confirm=not auto_mode)
+        if had_changes:
+            if recovered:
+                _ok(f"recovered {len(recovered)} changed file(s) "
+                    "directly from the sandbox")
+            prose = _PROJECT_FILE_RE.sub("", response).strip()
+            if prose:
+                print()
+                print(grey("  " + prose.replace("\n", "\n  ")))
+            return
         matched_tags = bool(_PROJECT_FILE_RE.search(response))
         if matched_tags:
             _write_project_changes(response, work_dir, confirm=not auto_mode)

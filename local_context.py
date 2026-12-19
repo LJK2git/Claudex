@@ -535,14 +535,16 @@ def read_folder(path: str, base_dir: str = ".", extensions: set = None,
 def create_project_zip(work_dir: str) -> dict:
     """Create a zip archive of a project folder for claude.ai code execution.
 
-    Returns {"ok", "path", "name", "file_count", "total_bytes", "skipped", "error"}.
+    Returns {"ok", "path", "name", "file_count", "total_bytes", "names",
+             "skipped", "error"}.
     Ignored directories/files and symlinks escaping the project are skipped.
     """
     root = os.path.realpath(work_dir)
     if not os.path.isdir(root):
         return {
             "ok": False, "path": None, "name": None, "file_count": 0,
-            "total_bytes": 0, "skipped": [], "error": f"Not a directory: {work_dir}",
+            "total_bytes": 0, "names": [], "skipped": [],
+            "error": f"Not a directory: {work_dir}",
         }
     base_name = os.path.basename(root.rstrip(os.sep)) or "project"
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", base_name).strip("-") or "project"
@@ -551,6 +553,7 @@ def create_project_zip(work_dir: str) -> dict:
     os.close(fd)
     file_count = 0
     total_bytes = 0
+    collected_names = []
     skipped = []
     try:
         with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -584,6 +587,7 @@ def create_project_zip(work_dir: str) -> dict:
                         skipped.append({"relpath": arcname, "reason": "archive size limit reached"})
                         continue
                     zf.write(target, arcname)
+                    collected_names.append(arcname)
                     file_count += 1
                     total_bytes += size
         if file_count == 0:
@@ -595,12 +599,12 @@ def create_project_zip(work_dir: str) -> dict:
             pass
         return {
             "ok": False, "path": None, "name": zip_name, "file_count": 0,
-            "total_bytes": 0, "skipped": skipped, "error": str(exc),
+            "total_bytes": 0, "names": [], "skipped": skipped, "error": str(exc),
         }
     return {
         "ok": True, "path": archive_path, "name": zip_name,
         "file_count": file_count, "total_bytes": total_bytes,
-        "skipped": skipped, "error": None,
+        "names": collected_names, "skipped": skipped, "error": None,
     }
 
 

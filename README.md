@@ -356,8 +356,9 @@ python /path/to/Claudex/claude_ai_client.py
    on most plans). Claudex instructs Claude to unzip it under
    `/home/claude/project`, edit the files there with shell/file tools, and
    create a result zip at a per-conversation path such as
-   `/home/claude/claudex-result-<conversation>.zip`. Legacy tool XML, shell
-   instructions, and machine-wide context are not included.
+   `/home/claude/claudex-result-<conversation>.zip` immediately after editing
+   (before extra checks or explanation). Legacy tool XML, shell instructions,
+   and machine-wide context are not included.
 3. Claude works in the sandbox and replies with a brief summary, so large files
    (like a 250 KB `App.swift`) are not regenerated token-by-token in the chat
    response. This keeps requests well inside the timeout.
@@ -369,9 +370,14 @@ python /path/to/Claudex/claude_ai_client.py
 
 If zipping or the sandbox upload fails, project mode automatically falls back to
 sending the project as inline text context (and Claude returns full-file
-`<file path="...">` blocks, as before). If the result zip cannot be downloaded,
-Claudex falls back to explicit `<file>` blocks in the response, if any. Disable
-zip upload with `--set project_zip=false` or `/settings project_zip off`.
+`<file path="...">` blocks, as before). If the result zip is missing or cannot be
+downloaded (for example, Claude was cut off by a usage limit before creating
+it), Claudex inspects the conversation and downloads the edited files directly
+from the sandbox's `/home/claude/project` folder, applying only files that
+changed. If that recovers nothing, it falls back to explicit `<file>` blocks in
+the response, if any. When Claude stops early because of a usage limit, Claudex
+also prints a warning. Disable zip upload with `--set project_zip=false` or
+`/settings project_zip off`.
 
 ### Project boundaries and limits
 
@@ -596,6 +602,7 @@ claude_ai_client.py
 └── REPL                  — All interactive commands
     ├── run_project()     — Upload zip, send prompt, download result zip, apply changed files
     ├── _apply_project_zip() — Safely write changed/new files from sandbox result zip
+    ├── _recover_project_from_sandbox() — Fallback: download changed files directly from sandbox
     ├── _write_project_changes() — Fallback: parse <file path="..."> blocks safely
     └── run_agent()       — Legacy /project off mode (markdown blocks + optional shell)
 
@@ -630,7 +637,7 @@ local_context.py
 
 - Manual mode (default) asks `Write <path>? [y/N]` for every file before writing
 - Project mode only writes relative paths inside the project directory; `../`, absolute paths, and symlink escapes are refused
-- Project mode never executes local shell commands or tool calls from Claude's response; the uploaded zip is only unpacked inside Claude's code execution sandbox, and the downloaded result archive is validated entry-by-entry before writing
+- Project mode never executes local shell commands or tool calls from Claude's response; the uploaded zip is only unpacked inside Claude's code execution sandbox, and the downloaded result archive or direct sandbox file fallback is validated entry-by-entry (relative paths only, no ignored/symlink entries) before writing
 - Each write shows the target path and line count
 
 ---
