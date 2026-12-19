@@ -52,6 +52,7 @@ On top of that, it adds a **local file context layer**: load files and folders i
 4. **SSE Streaming** — Parses `content_block_delta` events in real-time for word-by-word terminal output
 5. **File Context** — Reads local files/folders and injects their contents into prompts as structured context blocks
 6. **Project Mode** — Uploads the project folder as a zip, has Claude edit it in code execution and zip the result, then downloads and applies changed files inside the project directory
+7. **Chat History** — Lists claude.ai conversations with `/sessions` and resumes any selected chat
 
 ---
 
@@ -63,6 +64,7 @@ On top of that, it adds a **local file context layer**: load files and folders i
 | **Local File Context** | Read single files or entire folder trees into Claude's context |
 | **@mention Syntax** | Type `@src/main.py` in an interactive prompt to inject that file inline |
 | **Project Mode** | Uploads a whole project folder as a zip archive, downloads Claude's edited archive, writes changed files into the project |
+| **Chat History** | List claude.ai conversations with `/sessions` and continue an existing chat across turns |
 | **Token-Lean Prompt** | Project mode skips tool schemas, shell access and machine-wide context |
 | **Scoped Writes** | Project writes only accept relative paths inside the project directory |
 | **Write Confirmation** | Per-file `y/N` prompt before anything touches disk (unless auto mode) |
@@ -119,13 +121,18 @@ The native CLI is the normal way to use Claudex:
 ```bash
 cd ~/code/my-project
 python /path/to/Claudex/claude_ai_client.py
+# or, from the repo checkout on Linux/macOS, use the venv wrapper:
+#   alias claudex='/path/to/Claudex/claudex.sh'
+#   claudex
 ```
 
 It starts in **project mode** (`project_mode: true`): every prompt uploads the
 current project folder to Claude as a zip archive, Claude edits it in the code
 execution sandbox and zips the result, and Claudex writes the changed files
-back into that folder. If zip upload is unavailable, it falls back to sending
-the project as inline text.
+back into that folder. Project prompts continue the active conversation across
+turns until `/new`; use `/sessions` to list chat history and resume an older
+conversation. If zip upload is unavailable, it falls back to sending the
+project as inline text.
 
 Optional Windows batch helpers are included: `claudex.bat` / `claudex-cli.bat`
 run `claudex_launcher.py`, and `claudex-gateway.bat` runs the local gateway.
@@ -150,7 +157,7 @@ Cookie/account data lives at `~/.local/share/claudex/accounts.json`
 | `auto_fetch_browser` | `false` | launch Chrome + CDP to grab cookies when no session is saved |
 | `default_account` | `null` | account used when `--account` is not passed |
 | `default_model` | `"sonnet"` | model used when `--model` is not passed |
-| `stealth` | `false` | opt in to deleting conversations created by Claudex (after project prompts and on exit) |
+| `stealth` | `false` | opt in to deleting conversations created by Claudex (on `/new`, model/account changes, and exit) |
 | `auto_mode` | `false` | **manual** by default: ask before writes; `true` = auto |
 | `project_mode` | `true` | send whole project folder and write only the changed files Claude returns |
 | `project_zip` | `true` | upload the project as a zip archive for code execution instead of inline text |
@@ -268,10 +275,7 @@ python claude_ai_client.py --set stealth=true
 
   Fixed the empty-input crash and returned the complete updated file.
 
-  ◆ cleaning up session...
-  ✓ session cleaned
-
-  my-project ❯ exit
+  my-project ❯ add tests for the empty-input case
 ```
 
 ---
@@ -293,6 +297,11 @@ These are the slash commands implemented by the native CLI:
 | `/auto [on\|off]` | Manual (confirm writes) or auto mode for this session |
 | `/manual` | Switch to manual mode (confirm writes/commands) |
 | `/project [on\|off]` | Whole-project mode (default) or legacy agentic mode for this session |
+| `/sessions` | List recent claude.ai conversations with previews, dates, models, turn counts, and UUIDs |
+| `/sessions more` | Load the next page of conversation history |
+| `/sessions current` | Show the active conversation and its UUID |
+| `/sessions <number>` | Continue the listed conversation by number (for example `/sessions 3`) |
+| `/sessions <uuid-prefix>` | Continue a conversation by UUID or unique prefix (for example `/sessions d1bd0ba6`) |
 | `/settings [key val]` | Show settings, one key, or persist a key/value change |
 | `/accounts` | List saved cookie accounts |
 | `/account [name]` | Show or switch saved account (remembered as default) |
@@ -303,6 +312,26 @@ These are the slash commands implemented by the native CLI:
 | `/new` | Start a fresh conversation (cleans up the previous one when stealth is on) |
 | `/clear-session` | Wipe saved credentials from disk/memory and exit |
 | `exit / quit / q` | Quit (cleans up conversations when stealth is on) |
+
+Continuing a chat from history:
+
+```text
+  my-project ❯ /sessions
+  Conversations  use /sessions <number> to continue · /sessions more for older
+  ────────────────────────────────────────────────────────────────────────────
+     1. Fix the build issue in src/main.py
+       2026-12-18 20:55  claude-sonnet-5-5  2 turns  d1bd0ba6-fc7c-4f0c-86fb-12e2f2e26800
+     2. Named history chat
+       ...
+
+  my-project ❯ /sessions 1
+  ✓ continuing conversation: Fix the build issue in src/main.py
+  conv_id: d1bd0ba6-fc7c-4f0c-86fb-12e2f2e26800  ·  send a message to continue · /new for fresh chat
+  my-project ❯ also add regression tests
+```
+
+After selecting a conversation, prompts in project mode continue that chat (and
+upload the current local project snapshot each turn) until `/new`.
 
 ### Files, Images & Output
 
@@ -391,8 +420,13 @@ also prints a warning. Disable zip upload with `--set project_zip=false` or
   otherwise Claudex falls back to filename-hinted markdown code blocks, still
   restricted to the project directory and still confirmed per file in manual
   mode.
-- Each project prompt uses a fresh claude.ai conversation; when stealth is on,
-  that conversation is cleaned up after the prompt (and on exit).
+- Project prompts continue the active conversation across turns (including a
+  chat selected through `/sessions`) until `/new`, `/model`, an account change,
+  or exit. Reused conversations use unique sandbox result-zip paths each turn
+  so a stale zip from an earlier turn cannot be applied over newer local edits.
+- When stealth is on, Claudex-created conversations are cleaned up on `/new`,
+  `/model`, account changes, and exit; resumed historical conversations are
+  never auto-deleted.
 - Zip mode includes up to 50 MB per file and 200 MB uncompressed per project.
 - Inline-text fallback limits: 600,000 bytes per file, 600,000 characters of
   context per prompt (~150k tokens), and up to 60 text files per folder snapshot.
@@ -448,7 +482,8 @@ With `/project off`, Claudex uses the older agentic prompt and markdown
 code-block writer instead of whole-project snapshots. In this mode, Claudex
 auto-loads project files when the request looks code-related, and reused
 conversations can stay multi-turn until `/new`, `/model`, account changes, or
-cleanup on exit.
+cleanup on exit. `/sessions` works in both modes to list history and resume a
+previous conversation.
 
 ```bash
 python claude_ai_client.py
@@ -484,8 +519,8 @@ my-project ❯ /save ./output   ← write to a specific directory
 
 Session cleanup (stealth mode) is **off by default**. When enabled,
 conversations created by Claudex are deleted from your Claude.ai account when
-cleanup runs (after each project prompt, on `/new`, `/model`, account change,
-and on exit).
+cleanup runs (on `/new`, `/model`, account change, and on exit). Historical
+conversations resumed with `/sessions` are not deleted automatically.
 
 ```bash
 # Opt in persistently (delete Claudex-created conversations)

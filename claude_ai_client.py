@@ -337,6 +337,7 @@ def _print_help():
         sec("Session"),
         row("/help",           "this menu"),
         row("/clear  /new",    "fresh conversation"),
+        row("/sessions [n|more|current]", "list history / continue a chat"),
         row("/compact",        "summarize and shrink context"),
         row("/model <name>",   "switch model"),
         row("/models",         "list models"),
@@ -1048,6 +1049,165 @@ def _fetch_conversation(creds, conv_id, timeout=30):
         return resp.json(), None
     except Exception as exc:
         return None, str(exc)
+
+
+def _list_conversations(creds, limit=20, cursor=None, timeout=30):
+    """List conversations for the active account.
+
+    Returns (items, next_cursor, error); next_cursor is None on the last page.
+    """
+    try:
+        params = {"limit": str(limit)}
+        if cursor:
+            params["cursor"] = cursor
+        url = (f"{URL_BASE}/api/organizations/{creds.org_id}"
+               f"/chat_conversations_v2?{urllib.parse.urlencode(params)}")
+        headers = {
+            "User-Agent": UA,
+            "Referer": "https://claude.ai/",
+            "Accept": "application/json",
+            "Cookie": creds.cookie_header(),
+        }
+        if HAS_CFFI:
+            resp = cffi_requests.get(url, headers=headers,
+                                     impersonate="chrome", timeout=timeout)
+        elif std_requests:
+            resp = std_requests.get(url, headers=headers, timeout=timeout)
+        else:
+            return [], None, "No HTTP client available"
+        if resp.status_code != 200:
+            body = (resp.text or "")[:200] if hasattr(resp, "text") else ""
+            return [], None, f"Conversation list failed HTTP {resp.status_code}: {body}"
+        body = resp.json()
+        if isinstance(body, dict):
+            raw_items = body.get("data") or []
+            next_cursor = body.get("next_cursor") or None
+            if body.get("has_more") is False:
+                next_cursor = None
+        elif isinstance(body, list):
+            raw_items, next_cursor = body, None
+        else:
+            return [], None, "Unexpected conversation list response"
+        items = [item for item in raw_items
+                 if isinstance(item, dict) and (item.get("uuid") or item.get("id"))]
+        return items, next_cursor, None
+    except Exception as exc:
+        return [], None, str(exc)
+
+
+def _extract_message_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") == "text":
+                    parts.append(str(block.get("text") or ""))
+                elif isinstance(block.get("text"), str) and block.get("type") is None:
+                    parts.append(block["text"])
+            elif isinstance(block, str):
+                parts.append(block)
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def _strip_prompt_wrapper(text: str) -> str:
+    for marker in ("\n\nPrompt: ", "\nPrompt: "):
+        idx = text.rfind(marker)
+        if idx != -1:
+            return text[idx + len(marker):]
+    if text.startswith("Prompt: "):
+        return text[len("Prompt: "):]
+    return text
+
+
+def _summarize_conversation(conversation):
+    """Return (preview_text, user_turn_count) for a conversation payload."""
+    if not isinstance(conversation, dict):
+        return "", 0
+    messages = conversation.get("chat_messages") or []
+    turns = 0
+    preview = ""
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        sender = str(msg.get("sender") or msg.get("role") or "").lower()
+        if sender not in ("human", "user"):
+            continue
+        turns += 1
+        if preview:
+            continue
+        raw = _extract_message_text(msg.get("content"))
+        if not raw:
+            raw = str(msg.get("text") or "")
+        raw = _strip_prompt_wrapper(raw)
+        compact = " ".join(raw.split())
+        if compact:
+            preview = compact
+    if preview and len(preview) > 90:
+        preview = preview[:87].rstrip() + "..."
+    return preview, turns
+
+
+def _format_conversation_time(value: str) -> str:
+    if not value:
+        return "unknown time"
+    try:
+        dt = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OSError):
+        return str(value)[:16].replace("T", " ")
+
+
+def _populate_session_meta(creds, items, cache):
+    for item in items:
+        uid = item.get("uuid") or item.get("id")
+        if not uid or uid in cache:
+            continue
+        if str(item.get("name") or "").strip():
+            cache[uid] = {"preview": "", "turns": None}
+            continue
+        conversation, err = _fetch_conversation(creds, uid)
+        if err or not isinstance(conversation, dict):
+            cache[uid] = {"preview": "", "turns": None}
+            continue
+        preview, turns = _summarize_conversation(conversation)
+        cache[uid] = {"preview": preview, "turns": turns}
+
+
+def _print_session_list(items, start_index, active_id, meta_cache):
+    if not items:
+        _info("no conversations found")
+        return
+    print()
+    print(f"  {bold(orange('Conversations'))}  "
+          f"{grey('use /sessions <number> to continue · /sessions more for older')}")
+    print(grey("  " + "─" * 76))
+    for offset, item in enumerate(items):
+        idx = start_index + offset
+        uid = item.get("uuid") or item.get("id") or ""
+        meta = meta_cache.get(uid) or {}
+        name = str(item.get("name") or "").strip()
+        preview = str(meta.get("preview") or "").strip()
+        if name and preview and preview.lower() not in name.lower():
+            title = f"{name} — {preview}"
+        else:
+            title = name or preview or "(empty conversation)"
+        if len(title) > 72:
+            title = title[:69].rstrip() + "..."
+        marker = green("● ") if active_id and uid == active_id else "  "
+        print(f"  {marker}{orange(f'{idx:>2}.')} {white(title)}")
+        details = (f"      {grey(_format_conversation_time(item.get('updated_at') or item.get('created_at')))}"
+                   f"  {cyan(str(item.get('model') or '?'))}")
+        turns = meta.get("turns")
+        if turns:
+            details += f"  {grey(f'{turns} turn' + ('s' if turns != 1 else ''))}"
+        if item.get("is_archived"):
+            details += f"  {grey('archived')}"
+        details += f"  {grey(uid)}"
+        print(details)
+    print()
 
 
 def _upload_images(creds, paths):
@@ -1868,6 +2028,7 @@ def run_project(creds, user_message, model, session_state, work_dir,
                   f"{skipped[0]['relpath']} ({skipped[0]['reason']})")
         if zip_info.get("ok"):
             archive_path = zip_info["path"]
+            existing_conv = bool(session_state.get("conv_id"))
             try:
                 conv_id, err = _ensure_conversation(creds, model, session_state)
                 if err:
@@ -1896,7 +2057,12 @@ def run_project(creds, user_message, model, session_state, work_dir,
                     files_for_api.extend(img_files)
                     for e in img_errors:
                         _err(e)
-                result_zip_path = f"/home/claude/claudex-result-{conv_id}.zip"
+                if existing_conv:
+                    result_zip_path = (
+                        f"/home/claude/claudex-result-{conv_id}-"
+                        f"{uuid.uuid4().hex[:8]}.zip")
+                else:
+                    result_zip_path = f"/home/claude/claudex-result-{conv_id}.zip"
                 full_prompt = (
                     f"{PROJECT_ZIP_SYSTEM_PROMPT.format(zip_name=zip_name, zip_path=zip_path, result_path=result_zip_path)}"
                     f"\n\nPrompt: {user_message}"
@@ -2497,6 +2663,22 @@ def main():
                     reasoning=enable_reasoning, account=creds.account,
                     effort=effort, project_mode=project_mode)
 
+    session_list = []
+    session_meta_cache = {}
+    sessions_next_cursor = None
+
+    def _select_session(conv_id, item=None):
+        _cleanup()
+        session["conv_id"] = conv_id
+        session["created"] = False
+        meta = session_meta_cache.get(conv_id) or {}
+        name = str((item or {}).get("name") or "").strip()
+        title = name or str(meta.get("preview") or "").strip() or "(untitled)"
+        if len(title) > 72:
+            title = title[:69].rstrip() + "..."
+        _ok(f"continuing conversation: {title}")
+        _info(f"conv_id: {conv_id}  ·  send a message to continue · /new for fresh chat")
+
     _show_status()
     _info(f"account {creds.account or '?'}  ({accounts_path()})")
     _info(f"settings {settings_path()}")
@@ -2632,6 +2814,164 @@ def main():
                     else:
                         _err("usage: /project [on|off]")
 
+                elif cmd == "/sessions":
+                    parts = arg.split(None, 1)
+                    sub = parts[0].strip() if parts else ""
+                    low = sub.lower()
+                    if not sub:
+                        items, cursor, lerr = _list_conversations(
+                            creds, limit=20)
+                        if lerr:
+                            _err(lerr)
+                        else:
+                            session_list = list(items)
+                            sessions_next_cursor = cursor
+                            _populate_session_meta(
+                                creds, session_list, session_meta_cache)
+                            _print_session_list(
+                                session_list, 1, session.get("conv_id"),
+                                session_meta_cache)
+                            if sessions_next_cursor:
+                                _info("more history: /sessions more")
+                    elif low == "more":
+                        if not sessions_next_cursor:
+                            _info("no more conversations")
+                        else:
+                            items, cursor, lerr = _list_conversations(
+                                creds, limit=20,
+                                cursor=sessions_next_cursor)
+                            if lerr:
+                                _err(lerr)
+                            else:
+                                known = {
+                                    item.get("uuid") or item.get("id")
+                                    for item in session_list
+                                }
+                                start = len(session_list) + 1
+                                new_items = [
+                                    item for item in items
+                                    if (item.get("uuid") or item.get("id"))
+                                    not in known
+                                ]
+                                session_list.extend(new_items)
+                                sessions_next_cursor = cursor
+                                _populate_session_meta(
+                                    creds, new_items, session_meta_cache)
+                                if not new_items:
+                                    _info("no more conversations")
+                                else:
+                                    _print_session_list(
+                                        new_items, start,
+                                        session.get("conv_id"),
+                                        session_meta_cache)
+                                    if sessions_next_cursor:
+                                        _info("more history: /sessions more")
+                    elif low == "current":
+                        active = session.get("conv_id")
+                        if not active:
+                            _info("no active conversation — next prompt "
+                                  "starts a fresh chat")
+                        else:
+                            if active not in session_meta_cache:
+                                conv, ferr = _fetch_conversation(creds, active)
+                                if not ferr and isinstance(conv, dict):
+                                    preview, turns = _summarize_conversation(conv)
+                                    session_meta_cache[active] = {
+                                        "preview": preview, "turns": turns}
+                            meta = session_meta_cache.get(active) or {}
+                            title = (str(meta.get("preview") or "").strip()
+                                     or "(untitled)")
+                            if len(title) > 72:
+                                title = title[:69].rstrip() + "..."
+                            _info(f"active conversation: {title}")
+                            _info(f"conv_id: {active}  ·  /new for fresh chat")
+                    else:
+                        if not session_list:
+                            items, cursor, lerr = _list_conversations(
+                                creds, limit=20)
+                            if lerr:
+                                _err(lerr)
+                            else:
+                                session_list = list(items)
+                                sessions_next_cursor = cursor
+                        target_item = None
+                        target_id = None
+                        handled = False
+                        if sub.isdigit():
+                            idx = int(sub)
+                            if idx < 1:
+                                _err("conversation number must be 1 or higher")
+                                handled = True
+                            elif (idx <= len(session_list)
+                                  or (idx <= 1000 and len(sub) <= 4)):
+                                while (idx > len(session_list)
+                                       and sessions_next_cursor):
+                                    items, cursor, lerr = _list_conversations(
+                                        creds, limit=20,
+                                        cursor=sessions_next_cursor)
+                                    if lerr:
+                                        _err(lerr)
+                                        handled = True
+                                        break
+                                    if not items:
+                                        sessions_next_cursor = None
+                                        break
+                                    known = {
+                                        item.get("uuid") or item.get("id")
+                                        for item in session_list
+                                    }
+                                    session_list.extend(
+                                        item for item in items
+                                        if (item.get("uuid") or item.get("id"))
+                                        not in known)
+                                    sessions_next_cursor = cursor
+                                if idx <= len(session_list):
+                                    target_item = session_list[idx - 1]
+                                    target_id = (target_item.get("uuid")
+                                                 or target_item.get("id"))
+                                    handled = True
+                                elif not handled:
+                                    _err(f"no conversation #{idx} "
+                                         f"(only {len(session_list)} loaded)")
+                                    handled = True
+                        if not handled:
+                            q = sub.lower()
+                            matches = []
+                            for item in session_list:
+                                uid = str(item.get("uuid") or item.get("id") or "")
+                                if uid.lower() == q:
+                                    matches = [item]
+                                    break
+                                if uid.lower().startswith(q):
+                                    matches.append(item)
+                            if len(matches) == 1:
+                                target_item = matches[0]
+                                target_id = (target_item.get("uuid")
+                                             or target_item.get("id"))
+                            elif len(matches) > 1:
+                                choices = ", ".join(
+                                    str(m.get("uuid") or m.get("id"))[:8]
+                                    for m in matches[:5])
+                                _err(f"ambiguous prefix — matches: {choices}")
+                            elif len(q) == 36 and re.fullmatch(
+                                    r"[0-9a-f-]{36}", q):
+                                conv, ferr = _fetch_conversation(creds, q)
+                                if ferr or not isinstance(conv, dict):
+                                    _err(ferr or f"conversation not found: {sub}")
+                                else:
+                                    target_id = conv.get("uuid") or q
+                                    target_item = conv
+                                    preview, turns = _summarize_conversation(conv)
+                                    session_meta_cache[target_id] = {
+                                        "preview": preview, "turns": turns}
+                            else:
+                                _err(f"no conversation matching: {sub}")
+                        if target_id:
+                            if target_id not in session_meta_cache:
+                                _populate_session_meta(
+                                    creds, [target_item], session_meta_cache)
+                            _select_session(target_id, target_item)
+
                 elif cmd == "/accounts":
                     creds.list_accounts()
 
@@ -2653,6 +2993,9 @@ def main():
                                 _cleanup()
                             if creds.delete_account(target):
                                 session["conv_id"] = None; session["created"] = False
+                                session_list.clear()
+                                session_meta_cache.clear()
+                                sessions_next_cursor = None
                                 if creds.account:
                                     creds.ensure_org_id()
                                     _show_status()
@@ -2664,6 +3007,9 @@ def main():
                             if not creds.ensure_org_id():
                                 _warn("Could not resolve org_id for this account")
                             session["conv_id"] = None; session["created"] = False
+                            session_list.clear()
+                            session_meta_cache.clear()
+                            sessions_next_cursor = None
                             _ok(f"account → {creds.account}")
                             _show_status()
                         else:
@@ -2679,6 +3025,9 @@ def main():
                             if creds.load():
                                 creds.ensure_org_id()
                                 session["conv_id"] = None; session["created"] = False
+                                session_list.clear()
+                                session_meta_cache.clear()
+                                sessions_next_cursor = None
                                 _show_status()
                             else:
                                 _warn(creds.load_error or "imported, but no account selected")
@@ -2853,16 +3202,11 @@ def main():
                 staged_images.clear()
 
             if project_mode:
-                # Each project edit sends a fresh full snapshot and a fresh chat.
-                _cleanup()
-                session["conv_id"] = None; session["created"] = False
-                try:
-                    run_project(creds, user_msg, model, session, work_dir,
-                                auto_mode=auto_mode,
-                                enable_reasoning=enable_reasoning,
-                                effort=effort, image_paths=image_paths)
-                finally:
-                    _cleanup()
+                # Continue the active/selected conversation until /new.
+                run_project(creds, user_msg, model, session, work_dir,
+                            auto_mode=auto_mode,
+                            enable_reasoning=enable_reasoning,
+                            effort=effort, image_paths=image_paths)
             else:
                 run_agent(creds, user_msg, model, session, work_dir,
                           auto_mode=auto_mode, enable_reasoning=enable_reasoning,
