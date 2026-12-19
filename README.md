@@ -9,6 +9,8 @@
   ╚═════╝╚══════╝╚═╝  ╚═╝ ╚═════╝ ╚═════╝ ╚══════╝╚═╝  ╚═╝
 ```
 
+> ⚠️ **Note:** Claudex works, but its token usage is way too high compared with using Claude in a normal browser. Either use OpenCode or use your browser instead. I also recommend the **Switchboard** extension on [my GitHub page](https://github.com/LJK2git) — it lets you quickly switch between multiple Claude accounts without signing in and out each time.
+
 **Project-folder context · Scoped file write-back · claude.ai — no API key required**
 
 A reverse-engineered CLI client for Claude.ai that sends your local project to Claude in the conversation. Run it from a project folder, and Claudex uploads the project as a zip archive, lets Claude edit it in the code execution sandbox, downloads the edited archive, and writes only the changed files back into that folder — with per-file confirmation by default.
