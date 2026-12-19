@@ -338,6 +338,7 @@ def _print_help():
         row("/help",           "this menu"),
         row("/clear  /new",    "fresh conversation"),
         row("/sessions [n|more|current]", "list history / continue a chat"),
+        row("/refresh",        "reset the 20-minute timeout timer"),
         row("/compact",        "summarize and shrink context"),
         row("/model <name>",   "switch model"),
         row("/models",         "list models"),
@@ -1150,6 +1151,26 @@ def _summarize_conversation(conversation):
     return preview, turns
 
 
+def _extract_last_assistant_message(conversation) -> str:
+    """Return the most recent visible assistant reply text."""
+    if not isinstance(conversation, dict):
+        return ""
+    messages = conversation.get("chat_messages") or []
+    for msg in reversed(messages):
+        if not isinstance(msg, dict):
+            continue
+        sender = str(msg.get("sender") or msg.get("role") or "").lower()
+        if sender not in ("assistant", "model"):
+            continue
+        text = _extract_message_text(msg.get("content"))
+        if not text:
+            text = str(msg.get("text") or "")
+        text = text.strip()
+        if text:
+            return text
+    return ""
+
+
 def _format_conversation_time(value: str) -> str:
     if not value:
         return "unknown time"
@@ -1170,10 +1191,14 @@ def _populate_session_meta(creds, items, cache):
             continue
         conversation, err = _fetch_conversation(creds, uid)
         if err or not isinstance(conversation, dict):
-            cache[uid] = {"preview": "", "turns": None}
+            cache[uid] = {"preview": "", "turns": None, "last_message": None}
             continue
         preview, turns = _summarize_conversation(conversation)
-        cache[uid] = {"preview": preview, "turns": turns}
+        cache[uid] = {
+            "preview": preview,
+            "turns": turns,
+            "last_message": _extract_last_assistant_message(conversation),
+        }
 
 
 def _print_session_list(items, start_index, active_id, meta_cache):
@@ -1207,6 +1232,17 @@ def _print_session_list(items, start_index, active_id, meta_cache):
             details += f"  {grey('archived')}"
         details += f"  {grey(uid)}"
         print(details)
+    print()
+
+
+def _print_last_assistant_message(text):
+    if not text:
+        print(grey("  last Claude message: (none yet)"))
+        return
+    print()
+    print(f"  {grey('── last Claude message ──')}")
+    for line in str(text).splitlines():
+        print(f"  {white(line)}")
     print()
 
 
@@ -2666,18 +2702,51 @@ def main():
     session_list = []
     session_meta_cache = {}
     sessions_next_cursor = None
+    timeout_seconds = int(load_settings().get("request_timeout", 1200) or 1200)
+    timeout_deadline = time.monotonic() + timeout_seconds
+
+    def _reset_timeout_timer(announce=True):
+        nonlocal timeout_seconds, timeout_deadline
+        try:
+            value = int(load_settings().get("request_timeout", 1200) or 1200)
+        except (TypeError, ValueError):
+            value = 1200
+        timeout_seconds = value
+        timeout_deadline = time.monotonic() + timeout_seconds
+        if announce:
+            minutes, secs = divmod(timeout_seconds, 60)
+            if minutes:
+                label = f"{minutes}m {secs:02d}s"
+            else:
+                label = f"{secs}s"
+            _ok(f"timer reset — request timeout: {label} ({timeout_seconds}s)")
 
     def _select_session(conv_id, item=None):
         _cleanup()
         session["conv_id"] = conv_id
         session["created"] = False
         meta = session_meta_cache.get(conv_id) or {}
+        if meta.get("last_message") is None:
+            conversation, ferr = _fetch_conversation(creds, conv_id)
+            if not ferr and isinstance(conversation, dict):
+                if meta.get("turns") is None:
+                    preview, turns = _summarize_conversation(conversation)
+                    meta["preview"] = preview
+                    meta["turns"] = turns
+                meta["last_message"] = _extract_last_assistant_message(conversation)
+            else:
+                meta["last_message"] = ""
+                if ferr:
+                    _warn(f"could not load last message: {ferr}")
+            session_meta_cache[conv_id] = meta
         name = str((item or {}).get("name") or "").strip()
-        title = name or str(meta.get("preview") or "").strip() or "(untitled)"
+        title = (name or str(meta.get("preview") or "").strip()
+                 or "(untitled)")
         if len(title) > 72:
             title = title[:69].rstrip() + "..."
         _ok(f"continuing conversation: {title}")
         _info(f"conv_id: {conv_id}  ·  send a message to continue · /new for fresh chat")
+        _print_last_assistant_message(meta.get("last_message"))
 
     _show_status()
     _info(f"account {creds.account or '?'}  ({accounts_path()})")
@@ -2877,7 +2946,8 @@ def main():
                                 if not ferr and isinstance(conv, dict):
                                     preview, turns = _summarize_conversation(conv)
                                     session_meta_cache[active] = {
-                                        "preview": preview, "turns": turns}
+                                        "preview": preview, "turns": turns,
+                                        "last_message": _extract_last_assistant_message(conv)}
                             meta = session_meta_cache.get(active) or {}
                             title = (str(meta.get("preview") or "").strip()
                                      or "(untitled)")
@@ -2963,7 +3033,8 @@ def main():
                                     target_item = conv
                                     preview, turns = _summarize_conversation(conv)
                                     session_meta_cache[target_id] = {
-                                        "preview": preview, "turns": turns}
+                                        "preview": preview, "turns": turns,
+                                        "last_message": _extract_last_assistant_message(conv)}
                             else:
                                 _err(f"no conversation matching: {sub}")
                         if target_id:
@@ -2971,6 +3042,9 @@ def main():
                                 _populate_session_meta(
                                     creds, [target_item], session_meta_cache)
                             _select_session(target_id, target_item)
+
+                elif cmd == "/refresh":
+                    _reset_timeout_timer()
 
                 elif cmd == "/accounts":
                     creds.list_accounts()
@@ -3201,6 +3275,7 @@ def main():
                 _action("◆", f"staged {len(staged_images)} image(s)")
                 staged_images.clear()
 
+            _reset_timeout_timer(announce=False)
             if project_mode:
                 # Continue the active/selected conversation until /new.
                 run_project(creds, user_msg, model, session, work_dir,

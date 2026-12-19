@@ -302,6 +302,7 @@ These are the slash commands implemented by the native CLI:
 | `/sessions current` | Show the active conversation and its UUID |
 | `/sessions <number>` | Continue the listed conversation by number (for example `/sessions 3`) |
 | `/sessions <uuid-prefix>` | Continue a conversation by UUID or unique prefix (for example `/sessions d1bd0ba6`) |
+| `/refresh` | Reset the request-timeout timer to the configured duration (20 minutes by default) |
 | `/settings [key val]` | Show settings, one key, or persist a key/value change |
 | `/accounts` | List saved cookie accounts |
 | `/account [name]` | Show or switch saved account (remembered as default) |
@@ -327,11 +328,21 @@ Continuing a chat from history:
   my-project ❯ /sessions 1
   ✓ continuing conversation: Fix the build issue in src/main.py
   conv_id: d1bd0ba6-fc7c-4f0c-86fb-12e2f2e26800  ·  send a message to continue · /new for fresh chat
+
+  ── last Claude message ──
+  Fixed the empty-input crash and added a regression test.
+
   my-project ❯ also add regression tests
 ```
 
-After selecting a conversation, prompts in project mode continue that chat (and
-upload the current local project snapshot each turn) until `/new`.
+Selecting a conversation prints the last visible message Claude sent in that
+chat so you can see where you left off. After selecting a conversation, prompts
+in project mode continue that chat (and upload the current local project
+snapshot each turn) until `/new`.
+
+Use `/refresh` whenever you want to reset the request-timeout timer back to its
+full duration (for example, `timer reset — request timeout: 20m 00s (1200s)`).
+The timeout also restarts naturally on every new request.
 
 ### Files, Images & Output
 
