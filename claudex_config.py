@@ -26,7 +26,7 @@ DEFAULT_SETTINGS = {
     "project_zip": True,
     "reasoning": True,
     "reasoning_effort": "high",
-    "request_timeout": 600,
+    "request_timeout": 1200,
 }
 
 EFFORT_LEVELS = ("low", "medium", "high", "max")

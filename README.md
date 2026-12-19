@@ -163,7 +163,7 @@ Cookie/account data lives at `~/.local/share/claudex/accounts.json`
 | `project_zip` | `true` | upload the project as a zip archive for code execution instead of inline text |
 | `reasoning` | `true` | enable extended thinking (`thinking_mode: auto`) in CLI + Claude Code |
 | `reasoning_effort` | `"high"` | thinking effort: `low`, `medium`, `high`, `max` (CLI + Claude Code) |
-| `request_timeout` | `600` | timeout in seconds for a claude.ai response (30–3600) |
+| `request_timeout` | `1200` | timeout in seconds for a claude.ai response (30–3600; default 20 minutes) |
 
 ```bash
 python claude_ai_client.py --settings                       # show settings + paths

@@ -1313,9 +1313,9 @@ def _stream(creds, prompt, model, session_state, silent=False, spinner=None,
                 f"/chat_conversations/{conv_id}/completion")
     headers  = _make_headers(creds)
     try:
-        request_timeout = float(load_settings().get("request_timeout", 600))
+        request_timeout = float(load_settings().get("request_timeout", 1200))
     except (TypeError, ValueError):
-        request_timeout = 600.0
+        request_timeout = 1200.0
 
     parts    = []
     buffer   = ""
